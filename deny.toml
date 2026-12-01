@@ -2,7 +2,9 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, and comes only through las" },
+]
 
 [licenses]
 allow = [
