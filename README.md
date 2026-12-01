@@ -14,7 +14,7 @@ pull are plain Git.
 
 A `v*` tag builds `ggt` for x86_64 and aarch64 Linux and macOS and uploads one
 tarball per target to [GitHub Releases](https://github.com/GeoLang/geogit/releases).
-To build from a checkout, with Rust 1.88 or later:
+To build from a checkout, with Rust 1.89 or later:
 
 ```bash
 cargo build --release

@@ -15,7 +15,7 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/GeoLang/geogit"
 authors = ["GeoLang <tiletopia@proton.me>"]
 description = "Git-based versioned geospatial data store"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [workspace.dependencies]
 # Encoding
@@ -27,7 +27,7 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # GeoPackage / SQLite
-rusqlite = { version = "0.34", features = ["bundled", "blob", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "blob", "functions"] }
 
 # Geometry
 geo = "0.29"
@@ -57,7 +57,7 @@ clap = { version = "4", features = ["derive"] }
 rayon = "1"
 
 # Progress
-indicatif = "0.17"
+indicatif = "0.18"
 
 # Errors
 anyhow = "1"

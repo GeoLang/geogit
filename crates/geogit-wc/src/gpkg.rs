@@ -171,7 +171,7 @@ impl GeoPackageWorkingCopy {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT * FROM \"{table_name}\" WHERE CAST(\"{pk_column}\" AS TEXT) = ?1"
         ))?;
-        let names: Vec<String> = stmt.column_names().iter().map(|n| n.to_string()).collect();
+        let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let mut rows = stmt.query([pk])?;
         let Some(row) = rows.next()? else {
             return Ok(None);

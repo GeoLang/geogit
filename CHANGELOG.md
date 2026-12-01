@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-01: Building needs Rust 1.89. The bundled SQLite is 3.54.1, which
+  fixes CVE-2026-119375.
 - 2026-11-04: CI and the release workflow call the reusable workflows in
   `GeoLang/.github`. The `ggt-<target>.tar.gz` archives are unchanged.
 - 2026-09-16: Public docs match the code. The README says which import names the
