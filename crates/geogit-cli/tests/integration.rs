@@ -7,18 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Build path to the geogit binary (compiled in debug mode).
-fn geogit_bin() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // strip test binary name
-    path.pop(); // strip deps/
-    path.push("ggt");
-    path
-}
-
 /// Run geogit with given args in the given directory.
 fn run(dir: &Path, args: &[&str]) -> (String, String, bool) {
-    let output = Command::new(geogit_bin())
+    let output = Command::new(env!("CARGO_BIN_EXE_ggt"))
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Test User")
