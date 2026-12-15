@@ -1,71 +1,45 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GeoGit: Version Control for Geospatial Data</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--heading:#f0f6fc;--accent:#58a6ff;--accent2:#3fb950;--muted:#8b949e;--red:#f85149}
-body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.6}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.container{max-width:1100px;margin:0 auto;padding:0 24px}
-header{border-bottom:1px solid var(--border);padding:64px 0 40px;text-align:center}
-header h1{font-size:3.5rem;color:var(--heading);margin-bottom:12px}
-header .tagline{font-size:1.3rem;color:var(--muted);max-width:750px;margin:0 auto}
-.badges{margin-top:20px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-.badges img{height:24px}
-.hero{display:flex;gap:16px;justify-content:center;margin-top:28px;flex-wrap:wrap}
-.hero a{background:var(--accent);color:#fff;padding:12px 28px;border-radius:6px;font-weight:600;font-size:1rem;transition:opacity .2s}
-.hero a:hover{text-decoration:none;opacity:.85}
-.hero a.secondary{background:var(--card);border:1px solid var(--border)}
-section{padding:56px 0}
-section h2{font-size:1.9rem;color:var(--heading);margin-bottom:28px;border-bottom:1px solid var(--border);padding-bottom:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:20px}
-.card h3{color:var(--heading);margin-bottom:8px;font-size:1.1rem}
-.card ul{list-style:none;padding:0;margin:0}
-.card ul li{padding:3px 0;color:var(--text);font-size:.9rem}
-.card ul li::before{content:"✓ ";color:var(--accent2);font-weight:bold}
-code{background:#1c2128;padding:2px 6px;border-radius:4px;font-size:.85em;color:#f0f6fc}
-pre{background:#1c2128;border:1px solid var(--border);border-radius:8px;padding:16px;overflow-x:auto;font-size:.85rem;color:#f0f6fc;margin:12px 0}
-table{width:100%;border-collapse:collapse;margin:12px 0}
-th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:.9rem}
-th{color:var(--heading);background:var(--card);position:sticky;top:0}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;margin-top:24px}
-.stat{text-align:center;padding:20px;background:var(--card);border:1px solid var(--border);border-radius:8px}
-.stat .num{font-size:2rem;color:var(--heading);font-weight:bold}
-.stat .label{color:var(--muted);font-size:.85rem;margin-top:4px}
-footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color:var(--muted);font-size:.85rem}
-@media(max-width:600px){header h1{font-size:2.2rem}.grid{grid-template-columns:1fr}}
-</style>
+<meta name="description" content="Version control for geospatial data on top of Git. Import GeoPackage, Shapefile and PostGIS tables, edit a GeoPackage working copy in QGIS, and commit, branch, push and pull with Git.">
+<link rel="stylesheet" href="/assets/geolang-pages.css">
 </head>
 <body>
-<header>
-<div class="container">
-<h1>GeoGit</h1>
-<p class="tagline">Version control for geospatial data on top of Git. Import GeoPackage, Shapefile and PostGIS tables, edit a GeoPackage working copy in QGIS, and commit, branch, push and pull with Git.</p>
-<div class="badges">
-<img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License">
-<img src="https://img.shields.io/badge/Rust-2024-orange" alt="Rust">
-<img src="https://img.shields.io/badge/storage-Git-red" alt="Git Backend">
-<img src="https://github.com/GeoLang/geogit/actions/workflows/ci.yml/badge.svg" alt="CI">
-</div>
-<div class="hero">
-<a href="https://github.com/GeoLang/geogit">GitHub</a>
-<a href="#quickstart" class="secondary">Quick Start</a>
-<a href="#commands" class="secondary">Commands</a>
-<a href="#architecture" class="secondary">Architecture</a>
-<a href="./api/" class="secondary">API docs</a>
-</div>
-<div class="stats">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+    <nav class="site-nav container" aria-label="Main">
+        <a class="site-brand" href="./">GeoGit</a>
+        <div class="nav-links">
+            <a href="/#projects">All projects</a>
+            <a href="#quickstart">Quick start</a>
+            <a href="#commands">CLI</a>
+            <a class="nav-source" href="https://github.com/GeoLang/geogit">GitHub</a>
+        </div>
+    </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+    <div class="hero-content container">
+        <h1><span>GeoGit</span></h1>
+        <p class="hero-sub">Version control for geospatial data on top of Git. Import GeoPackage, Shapefile and PostGIS tables, edit a GeoPackage working copy in QGIS, and commit, branch, push and pull with Git.</p>
+        <div class="hero-actions">
+            <a class="btn btn-accent" href="#quickstart">Quick start</a>
+            <a class="btn" href="#commands">Commands</a>
+            <a class="btn" href="#architecture">Architecture</a>
+            <a class="btn" href="./api/">API docs</a>
+        </div>
+        <div class="stats">
 <div class="stat"><div class="num">5</div><div class="label">Rust crates</div></div>
 <div class="stat"><div class="num">29</div><div class="label">Top-level CLI commands</div></div>
 <div class="stat"><div class="num">3</div><div class="label">CI platforms: Linux, macOS, Windows</div></div>
 <div class="stat"><div class="num">4</div><div class="label">Release targets: x86_64 and aarch64 Linux and macOS</div></div>
 </div>
-</div>
-</header>
+    </div>
+</section>
 
 <section>
 <div class="container">
@@ -193,7 +167,7 @@ ggt push origin master</pre>
 <section id="commands">
 <div class="container">
 <h2>CLI Commands</h2>
-<table>
+<div aria-label="CLI Commands" class="table-scroll" role="region" tabindex="0"><table>
 <thead>
 <tr><th>Command</th><th>Description</th></tr>
 </thead>
@@ -228,7 +202,7 @@ ggt push origin master</pre>
 <tr><td><code>ggt lfs+ ls-files|fetch|gc</code></td><td>Manage Git LFS objects</td></tr>
 <tr><td><code>ggt version</code></td><td>Show version information</td></tr>
 </tbody>
-</table>
+</table></div>
 </div>
 </section>
 
@@ -300,7 +274,7 @@ ggt push origin master</pre>
 <section>
 <div class="container">
 <h2>What Is Implemented</h2>
-<table>
+<div aria-label="What Is Implemented" class="table-scroll" role="region" tabindex="0"><table>
 <thead>
 <tr><th>Feature</th><th>GeoGit</th></tr>
 </thead>
@@ -320,7 +294,7 @@ ggt push origin master</pre>
 <tr><td>Point cloud</td><td>Import and inspect</td></tr>
 <tr><td>License</td><td>AGPL-3.0-or-later</td></tr>
 </tbody>
-</table>
+</table></div>
 </div>
 </section>
 
@@ -334,13 +308,20 @@ cargo build --release
 # Binary at target/release/ggt</pre>
 </div>
 </section>
+</main>
 
-<footer>
-<div class="container">
+<footer class="site-footer">
+    <div class="footer-inner container">
+        <div>
 <p>GeoGit is open source under the <a href="https://github.com/GeoLang/geogit/blob/master/LICENSE">AGPL-3.0 license</a>.</p>
-<p style="margin-top:8px">Built by <a href="https://github.com/GeoLang">GeoLang</a></p>
-<p>&copy; 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
-</div>
+<p style="margin-top:8px">Built by <a href="/">GeoLang</a></p>
+<p>© 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
+        </div>
+        <div class="footer-links">
+            <a href="/#projects">All projects</a>
+            <a href="https://github.com/GeoLang/geogit/actions/workflows/ci.yml">CI status</a>
+        </div>
+    </div>
 </footer>
 </body>
 </html>
