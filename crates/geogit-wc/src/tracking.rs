@@ -165,7 +165,7 @@ impl ChangeTracker {
         table_name: &str,
         pk: &str,
     ) -> rusqlite::Result<HashMap<String, ColumnValue>> {
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT column_name, \"value\" FROM {} WHERE table_name = ?1 AND pk = ?2",
             self.old_values_table
         ))?;

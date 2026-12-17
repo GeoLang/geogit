@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -6,13 +6,14 @@ use clap::{Parser, Subcommand};
 
 use geo::{Area, Contains, Coord, LineString, Point, Polygon};
 use geogit_core::dataset::DatasetMeta;
+use geogit_core::diff::FeatureDelta;
 use geogit_encoding::feature::StoredFeature;
 use geogit_encoding::legend::Legend;
 use geogit_encoding::path::PathStructure;
 use geogit_encoding::schema::{Column, DataType, Schema};
 use geogit_encoding::value::ColumnValue;
 use geogit_git::tree::TreeBuilder;
-use geogit_git::{ConflictVersion, Repository};
+use geogit_git::{ConflictVersion, FEATURE_DIR, INDEX, Repository};
 use geogit_wc::gpkg::{GeoPackageWorkingCopy, read_sqlite_value, table_name};
 use geogit_wc::traits::WorkingCopy;
 
@@ -374,8 +375,35 @@ enum RasterCommand {
     },
 }
 
+fn move_feature_files_into_git(root: &Path) -> Result<()> {
+    let repo = Repository::open(root)?;
+    if repo.keeps_features_out_of_worktree()? {
+        return Ok(());
+    }
+    let mut feature_dirs = Vec::new();
+    find_datasets(root, "", &mut feature_dirs);
+    for dataset in &mut feature_dirs {
+        dataset.push('/');
+        dataset.push_str(FEATURE_DIR);
+    }
+    feature_dirs.retain(|feature_dir| root.join(feature_dir).exists());
+    if feature_dirs.is_empty() {
+        return Ok(());
+    }
+    eprintln!("Moving the feature files of this repository into git, which happens once.");
+    // git add marks conflicts as resolved
+    if !repo.merge_in_progress()? {
+        repo.stage_worktree_paths(&feature_dirs)?;
+    }
+    repo.keep_features_out_of_worktree()
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let creates_repository = matches!(cli.command, Command::Init { .. } | Command::Clone { .. });
+    if !creates_repository && let Ok(root) = find_repo_root() {
+        move_feature_files_into_git(&root)?;
+    }
     match cli.command {
         Command::Init {
             dir,
@@ -706,11 +734,34 @@ fn format_value(v: &ColumnValue) -> String {
     }
 }
 
-fn load_features_from_tree(feature_dir: &Path, meta: &DatasetMeta) -> Result<Vec<FeatureRow>> {
-    let mut features = Vec::new();
-    let legend_dir = feature_dir.parent().unwrap().join("meta/legend");
-    let legends = load_legends(&legend_dir)?;
-    walk_feature_files(feature_dir, &legends, &meta.schema, &mut features)?;
+fn load_features_from_index(root: &Path, ds: &str, meta: &DatasetMeta) -> Result<Vec<FeatureRow>> {
+    let repo = Repository::open(root)?;
+    let legends = load_legends(&root.join(ds).join(LEGEND_DIR))?;
+    let feature_dir = format!("{ds}/{FEATURE_DIR}/");
+    let paths = repo.list_index_files(&feature_dir)?;
+    let conflicts = repo.list_conflicts()?;
+    if let Some(conflict) = conflicts.iter().find(|path| path.starts_with(&feature_dir)) {
+        bail!("{conflict} is in conflict. Pick a version with `ggt resolve` first.");
+    }
+    decode_features(&repo, INDEX, &paths, &legends, &meta.schema)
+}
+
+fn decode_features(
+    repo: &Repository,
+    reference: &str,
+    paths: &[String],
+    legends: &HashMap<String, Legend>,
+    schema: &Schema,
+) -> Result<Vec<FeatureRow>> {
+    let blobs = repo.read_files_at(reference, paths)?;
+    let mut features = Vec::with_capacity(paths.len());
+    for (path, data) in paths.iter().zip(blobs) {
+        let data = data.with_context(|| format!("git has no file {path}"))?;
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        if let Some(feature) = decode_feature_file(file_name, &data, legends, schema)? {
+            features.push(feature);
+        }
+    }
     Ok(features)
 }
 
@@ -758,22 +809,13 @@ fn load_features_at(
         reference,
         &format!("{dataset}/.table-dataset/meta/legend"),
     )?;
-    let feature_dir = format!("{dataset}/.table-dataset/feature");
-    let relative_paths = repo.ls_tree_recursive(reference, &feature_dir)?;
-    let paths: Vec<String> = relative_paths
+    let feature_dir = format!("{dataset}/{FEATURE_DIR}");
+    let paths: Vec<String> = repo
+        .ls_tree_recursive(reference, &feature_dir)?
         .iter()
         .map(|relative_path| format!("{feature_dir}/{relative_path}"))
         .collect();
-    let blobs = repo.read_files_at(reference, &paths)?;
-    let mut features = Vec::new();
-    for (relative_path, data) in relative_paths.into_iter().zip(blobs) {
-        let data = data.with_context(|| format!("read feature {relative_path} at {reference}"))?;
-        let file_name = relative_path.rsplit('/').next().unwrap_or(&relative_path);
-        if let Some(feature) = decode_feature_file(file_name, &data, &legends, &meta.schema)? {
-            features.push(feature);
-        }
-    }
-    Ok(features)
+    decode_features(repo, reference, &paths, &legends, &meta.schema)
 }
 
 fn decode_feature_file(
@@ -810,30 +852,6 @@ fn decode_feature_file(
         vec![ColumnValue::Null; pk_cols.len()]
     };
     Ok(Some((pk, values)))
-}
-
-fn walk_feature_files(
-    dir: &Path,
-    legends: &HashMap<String, Legend>,
-    schema: &Schema,
-    out: &mut Vec<FeatureRow>,
-) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_feature_files(&path, legends, schema, out)?;
-        } else {
-            let data = std::fs::read(&path)?;
-            let file_name = path.file_name().unwrap().to_string_lossy();
-            if let Some(feature) = decode_feature_file(&file_name, &data, legends, schema)? {
-                out.push(feature);
-            }
-        }
-    }
-    Ok(())
 }
 
 fn working_copy_datasets(root: &Path, wc: &GeoPackageWorkingCopy) -> Result<Vec<String>> {
@@ -924,8 +942,7 @@ fn refresh_working_copy(root: &Path, wc_gpkg: &Path) -> Result<()> {
     let mut wc = GeoPackageWorkingCopy::open(wc_gpkg)?;
     for ds in &datasets {
         let meta = load_dataset_meta(root, ds)?;
-        let feature_dir = root.join(ds).join(".table-dataset/feature");
-        let features = load_features_from_tree(&feature_dir, &meta)?;
+        let features = load_features_from_index(root, ds, &meta)?;
         write_dataset_to_working_copy(root, &mut wc, ds, &meta, features)?;
     }
     Ok(())
@@ -1005,6 +1022,7 @@ fn tracked_pk_text(pk: &[ColumnValue]) -> String {
 const LEGEND_DIR: &str = ".table-dataset/meta/legend";
 
 fn sync_wc_to_tree(root: &Path, wc: &GeoPackageWorkingCopy, filters: &[String]) -> Result<()> {
+    let repo = Repository::open(root)?;
     let datasets = working_copy_datasets(root, wc)?;
 
     for ds in &datasets {
@@ -1052,7 +1070,8 @@ fn sync_wc_to_tree(root: &Path, wc: &GeoPackageWorkingCopy, filters: &[String]) 
         } else {
             PathStructure::default()
         };
-        let feature_dir = root.join(ds).join(".table-dataset/feature");
+        let feature_path =
+            |pk: &[ColumnValue]| format!("{ds}/{FEATURE_DIR}/{}", ps.feature_path(pk));
         let encode = |values: &HashMap<String, ColumnValue>| -> Result<Vec<u8>> {
             let stored = StoredFeature {
                 legend_hash: legend_hash.clone(),
@@ -1061,60 +1080,71 @@ fn sync_wc_to_tree(root: &Path, wc: &GeoPackageWorkingCopy, filters: &[String]) 
             Ok(stored.to_msgpack())
         };
 
-        let mut deleted_paths = HashSet::new();
+        let lacks_a_column = |values: &HashMap<String, ColumnValue>| {
+            schema.0.iter().any(|c| !values.contains_key(&c.name))
+        };
+        let compared_paths: Vec<String> = changes
+            .iter()
+            .filter(|delta| match delta {
+                FeatureDelta::Insert { .. } => true,
+                FeatureDelta::Update { new, .. } => lacks_a_column(new),
+                FeatureDelta::Delete { .. } => false,
+            })
+            .map(|delta| feature_path(delta.pk()))
+            .collect();
+        let blobs = repo.read_files_at(INDEX, &compared_paths)?;
+        let mut stored_files: HashMap<String, Vec<u8>> = compared_paths
+            .into_iter()
+            .zip(blobs)
+            .filter_map(|(path, blob)| Some((path, blob?)))
+            .collect();
+        let legends = load_legends(&root.join(ds).join(LEGEND_DIR))?;
+
+        let mut staged_files: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
         for delta in &changes {
-            let rel_path = ps.feature_path(delta.pk());
-            let full_path = feature_dir.join(&rel_path);
-            match delta {
-                geogit_core::diff::FeatureDelta::Insert { pk, new } => {
-                    let replaces_feature = !deleted_paths.contains(&rel_path)
-                        && full_path.exists()
-                        && std::fs::read(&full_path)? != encode(new)?;
-                    if replaces_feature {
+            let path = feature_path(delta.pk());
+            let new = match delta {
+                FeatureDelta::Delete { .. } => {
+                    stored_files.remove(&path);
+                    staged_files.insert(path, None);
+                    continue;
+                }
+                FeatureDelta::Insert { pk, new } => {
+                    if let Some(stored) = stored_files.get(&path)
+                        && *stored != encode(new)?
+                    {
                         bail!(
                             "{ds} already has a feature {}, give the new one another key",
                             format_pk(pk)
                         );
                     }
+                    new
                 }
-                geogit_core::diff::FeatureDelta::Delete { .. } => {
-                    deleted_paths.insert(rel_path);
+                FeatureDelta::Update { new, .. } => new,
+            };
+            let mut values = new.clone();
+            if lacks_a_column(new)
+                && let Some(stored) = stored_files.get(&path)
+            {
+                let file_name = path.rsplit('/').next().unwrap_or(&path);
+                let (_, stored) = decode_feature_file(file_name, stored, &legends, &schema)?
+                    .with_context(|| format!("{path} has no legend"))?;
+                for (name, value) in stored {
+                    values.entry(name).or_insert(value);
                 }
-                geogit_core::diff::FeatureDelta::Update { .. } => {}
             }
+            staged_files.insert(path, Some(encode(&values)?));
         }
 
-        for delta in &changes {
-            match delta {
-                geogit_core::diff::FeatureDelta::Insert { pk, new }
-                | geogit_core::diff::FeatureDelta::Update { pk, new, .. } => {
-                    let rel_path = ps.feature_path(pk);
-                    let full_path = feature_dir.join(&rel_path);
-                    let mut values = new.clone();
-                    let lacks_a_column = schema.0.iter().any(|c| !new.contains_key(&c.name));
-                    if lacks_a_column && full_path.exists() {
-                        let file_name = full_path.file_name().unwrap().to_string_lossy();
-                        let stored = std::fs::read(&full_path)?;
-                        let legends = load_legends(&root.join(ds).join(LEGEND_DIR))?;
-                        let (_, stored) =
-                            decode_feature_file(&file_name, &stored, &legends, &schema)?
-                                .with_context(|| format!("{rel_path} in {ds} has no legend"))?;
-                        for (name, value) in stored {
-                            values.entry(name).or_insert(value);
-                        }
-                    }
-                    if let Some(parent) = full_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&full_path, encode(&values)?)?;
-                }
-                geogit_core::diff::FeatureDelta::Delete { pk, .. } => {
-                    let rel_path = ps.feature_path(pk);
-                    let full_path = feature_dir.join(&rel_path);
-                    let _ = std::fs::remove_file(&full_path);
-                }
-            }
-        }
+        let removed_paths: Vec<String> = staged_files
+            .iter()
+            .filter(|(_, data)| data.is_none())
+            .map(|(path, _)| path.clone())
+            .collect();
+        let written_files = staged_files
+            .into_iter()
+            .filter_map(|(path, data)| Some((path, data?)));
+        repo.stage_files(&removed_paths, written_files)?;
         if commits_whole_dataset {
             wc.clear_tracking(ds)?;
             continue;
@@ -1219,7 +1249,7 @@ fn cmd_init(dir: &Path, import: Option<&str>, spatial_filter: Option<&str>) -> R
         std::fs::create_dir_all(dir)?;
         dir.canonicalize()?
     };
-    let _repo = Repository::init(&dir)?;
+    Repository::init(&dir)?.keep_features_out_of_worktree()?;
 
     // Create .gitignore to exclude working copy
     let gitignore = dir.join(".gitignore");
@@ -1273,6 +1303,7 @@ fn cmd_clone(url: &str, dest: Option<&Path>, spatial_filter: Option<&str>) -> Re
 }
 
 fn cmd_import(source: &str, name: Option<&str>, replace: bool) -> Result<()> {
+    refuse_during_a_merge(&Repository::open(&find_repo_root()?)?)?;
     if source.starts_with("postgresql://") || source.starts_with("postgres://") {
         return import_postgis(source, name, replace);
     }
@@ -1325,6 +1356,15 @@ fn cmd_import(source: &str, name: Option<&str>, replace: bool) -> Result<()> {
         "SHP" | "SHAPEFILE" => import_shapefile(Path::new(path), name, replace),
         _ => bail!("unsupported format: {format}. Supported: GPKG, SHP, postgresql://"),
     }
+}
+
+fn refuse_during_a_merge(repo: &Repository) -> Result<()> {
+    if repo.merge_in_progress()? {
+        bail!(
+            "a merge is in progress. Finish it with `ggt merge --continue`, or drop it with `ggt merge --abort`."
+        );
+    }
+    Ok(())
 }
 
 fn keep_column_ids_of_replaced_dataset(
@@ -2228,11 +2268,7 @@ fn cmd_status() -> Result<()> {
 fn cmd_commit(message: &str, filters: &[String]) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
-    if repo.merge_in_progress()? {
-        bail!(
-            "a merge is in progress. Finish it with `ggt merge --continue`, or drop it with `ggt merge --abort`."
-        );
-    }
+    refuse_during_a_merge(&repo)?;
     let wc_gpkg = wc_path(&root)?;
     if !wc_gpkg.exists() {
         println!("{}", repo.commit(message)?);
@@ -2395,19 +2431,19 @@ fn print_file_diff(entries: &[geogit_git::DiffEntry], stat: bool) {
     }
 }
 
-fn print_delta(delta: &geogit_core::diff::FeatureDelta) {
+fn print_delta(delta: &FeatureDelta) {
     let pk_str = format_pk(delta.pk());
     match delta {
-        geogit_core::diff::FeatureDelta::Insert { new, .. } => {
+        FeatureDelta::Insert { new, .. } => {
             println!("  \x1b[32m+ {pk_str}\x1b[0m");
             for (k, v) in new {
                 println!("      {k}: {}", format_value(v));
             }
         }
-        geogit_core::diff::FeatureDelta::Delete { .. } => {
+        FeatureDelta::Delete { .. } => {
             println!("  \x1b[31m- {pk_str}\x1b[0m");
         }
-        geogit_core::diff::FeatureDelta::Update {
+        FeatureDelta::Update {
             new,
             old,
             changed_columns,
@@ -2464,6 +2500,16 @@ fn cmd_switch(branch: &str, create: bool) -> Result<()> {
     Ok(())
 }
 
+fn refuse_staged_changes(repo: &Repository) -> Result<()> {
+    // git lists every staged feature when it refuses the merge itself
+    if repo.has_staged_changes()? {
+        bail!(
+            "imported or added data is not committed. Commit it with `ggt commit`, or discard it with `ggt reset`."
+        );
+    }
+    Ok(())
+}
+
 fn cmd_merge(branch: Option<&str>, abort: bool, cont: bool) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
@@ -2498,7 +2544,9 @@ fn cmd_merge(branch: Option<&str>, abort: bool, cont: bool) -> Result<()> {
         }
         return Ok(());
     }
+    refuse_during_a_merge(&repo)?;
     refuse_to_discard_edits(&edited)?;
+    refuse_staged_changes(&repo)?;
     let branch = branch.context("specify a branch to merge")?;
     let result = repo.merge(branch)?;
     if result.success {
@@ -2538,6 +2586,8 @@ fn cmd_pull(remote: &str, branch: Option<&str>) -> Result<()> {
     let repo = Repository::open(&root)?;
     let wc_gpkg = wc_path(&root)?;
     refuse_to_discard_edits(&datasets_with_edits(&root, &wc_gpkg)?)?;
+    refuse_during_a_merge(&repo)?;
+    refuse_staged_changes(&repo)?;
     let out = repo.pull(remote, branch)?;
     println!("{out}");
     if wc_gpkg.exists() {
@@ -2588,7 +2638,7 @@ fn cmd_restore(datasets: &[String], source: &str) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
     for ds in datasets {
-        repo.checkout_path(source, &format!("{ds}/.table-dataset"))?;
+        repo.restore_dataset(source, ds)?;
         println!("Restored {ds} from {source}");
     }
     let wc_gpkg = wc_path(&root)?;
@@ -2596,8 +2646,7 @@ fn cmd_restore(datasets: &[String], source: &str) -> Result<()> {
         let mut wc = GeoPackageWorkingCopy::open(&wc_gpkg)?;
         for ds in datasets {
             let meta = load_dataset_meta(&root, ds)?;
-            let feature_dir = root.join(ds).join(".table-dataset/feature");
-            let features = load_features_from_tree(&feature_dir, &meta)?;
+            let features = load_features_from_index(&root, ds, &meta)?;
             write_dataset_to_working_copy(&root, &mut wc, ds, &meta, features)?;
         }
     }
@@ -2630,8 +2679,7 @@ fn cmd_checkout(datasets: &[String]) -> Result<()> {
             continue;
         }
         let meta = load_dataset_meta(&root, ds)?;
-        let feature_dir = root.join(ds).join(".table-dataset/feature");
-        let features = load_features_from_tree(&feature_dir, &meta)?;
+        let features = load_features_from_index(&root, ds, &meta)?;
         let total = features.len();
         let written = write_dataset_to_working_copy(&root, &mut wc, ds, &meta, features)?;
         if written < total {
@@ -2698,7 +2746,7 @@ fn cmd_resolve(
     if let Some(file_path) = with_file {
         let conflict = conflict.context("must specify conflict path with --with-file")?;
         let (dataset, _) = conflict
-            .split_once("/.table-dataset/feature/")
+            .split_once(&format!("/{FEATURE_DIR}/"))
             .with_context(|| format!("{conflict} is not a feature path"))?;
         let meta = load_dataset_meta(&root, dataset)?;
         let geojson = std::fs::read_to_string(file_path)
@@ -2726,7 +2774,7 @@ fn cmd_resolve(
         std::fs::write(&conflict_path, stored.to_msgpack())
             .with_context(|| format!("failed to write resolution to {conflict}"))?;
         // Stage the resolved file
-        repo.resolve_conflicts(&[conflict])?;
+        repo.resolve_conflicts(&[conflict.to_string()])?;
         println!("Resolved {conflict} with file {}", file_path.display());
         return Ok(());
     }
@@ -2755,22 +2803,23 @@ fn cmd_resolve(
         )?
     };
 
-    for path in &conflicts {
-        match strategy {
-            "ours" => repo.take_conflict_version(path, ConflictVersion::Ours)?,
-            "theirs" => repo.take_conflict_version(path, ConflictVersion::Theirs)?,
-            "ancestor" => repo.take_conflict_version(path, ConflictVersion::Ancestor)?,
-            "delete" => repo.remove_worktree_file(path)?,
-            // git's merge result stays in the tree
-            "workingcopy" => {}
-            _ => bail!(
-                "unknown resolution strategy: {strategy}. Use: ours, theirs, ancestor, delete, workingcopy"
-            ),
+    match strategy {
+        "ours" => repo.take_conflict_version(&conflicts, ConflictVersion::Ours)?,
+        "theirs" => repo.take_conflict_version(&conflicts, ConflictVersion::Theirs)?,
+        "ancestor" => repo.take_conflict_version(&conflicts, ConflictVersion::Ancestor)?,
+        "delete" => {
+            for path in &conflicts {
+                repo.remove_worktree_file(path)?;
+            }
         }
+        // git's merge result stays in the tree
+        "workingcopy" => {}
+        _ => bail!(
+            "unknown resolution strategy: {strategy}. Use: ours, theirs, ancestor, delete, workingcopy"
+        ),
     }
 
-    let refs: Vec<&str> = conflicts.iter().map(|s| s.as_str()).collect();
-    repo.resolve_conflicts(&refs)?;
+    repo.resolve_conflicts(&conflicts)?;
     println!(
         "Resolved {} conflict(s) with strategy '{strategy}'",
         conflicts.len()
@@ -2842,8 +2891,7 @@ fn cmd_export(
         (meta, features)
     } else {
         let meta = load_dataset_meta(&root, dataset)?;
-        let feature_dir = root.join(dataset).join(".table-dataset/feature");
-        let features = load_features_from_tree(&feature_dir, &meta)?;
+        let features = load_features_from_index(&root, dataset, &meta)?;
         (meta, features)
     };
 
@@ -3069,8 +3117,9 @@ fn cmd_data_info(dataset: &str) -> Result<()> {
     }
 
     let meta = load_dataset_meta(&root, dataset)?;
-    let feature_dir = root.join(dataset).join(".table-dataset/feature");
-    let count = count_files(&feature_dir);
+    let count = Repository::open(&root)?
+        .list_index_files(&format!("{dataset}/{FEATURE_DIR}"))?
+        .len();
 
     println!("Dataset: {dataset}");
     println!("Type: table");

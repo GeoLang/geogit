@@ -21,8 +21,8 @@ cargo build --release
 # binary at target/release/ggt
 ```
 
-`ggt` runs the `git` on `PATH` for every repository operation, and `git-lfs` for
-`ggt lfs+` and for point cloud and raster tiles.
+`ggt` runs the `git` on `PATH`, version 2.35 or later, for every repository
+operation, and `git-lfs` for `ggt lfs+` and for point cloud and raster tiles.
 
 ## Quick Start
 
@@ -130,6 +130,10 @@ myproject/
 └── myproject.gpkg              # working copy
 ```
 
+- The files under `feature/` are in Git and not on disk. `ggt` excludes them with
+  a Git sparse checkout, and writes them with `git fast-import`. A conflicted
+  feature is on disk until the merge ends. `git ls-files` lists them, and
+  `git show :<path>` prints one.
 - Unchanged features keep the same blob across commits, so Git stores them once.
 - The working copy is a GeoPackage. SQL triggers record inserts, updates and
   deletes, and `ggt commit` writes those rows into the tree.
@@ -142,6 +146,10 @@ myproject/
 
 ### Limits
 
+- **Size**: Git rewrites its index, which lists every feature, on each commit.
+  Committing one edit takes 0.3 seconds with 100,000 features and 3 seconds with
+  a million. Switching branches rebuilds the working copy, which takes 14
+  seconds with a million.
 - **Merge** runs plain `git merge` on the feature blobs. There is no
   feature-aware three-way merge, so two edits to the same feature conflict as
   opaque binary blobs. `ggt resolve --with ours|theirs|ancestor|delete` or

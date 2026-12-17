@@ -226,7 +226,7 @@ fn test_import_gpkg_and_status() {
 
     // Verify the dataset tree was created
     assert!(repo.join("cities/.table-dataset/meta/schema.json").exists());
-    assert!(repo.join("cities/.table-dataset/feature").exists());
+    assert_eq!(feature_paths(&repo, "cities").len(), 3);
 
     // Status should show no changes (WC == tree)
     let (stdout, _, success) = run(&repo, &["status"]);
@@ -285,40 +285,56 @@ fn test_hints_name_the_ggt_binary() {
     assert!(stdout.contains("`ggt commit -m"), "import hint: {stdout}");
 }
 
-fn collect_feature_files(dir: &Path, found: &mut Vec<PathBuf>) {
+fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "git {args:?} failed: {stderr}");
+    output.stdout
+}
+
+fn feature_paths(repo: &Path, dataset: &str) -> Vec<String> {
+    let feature_dir = format!("{dataset}/.table-dataset/feature");
+    String::from_utf8(git(repo, &["ls-files", "--", &feature_dir]))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn stored_feature(repo: &Path, path: &str) -> geogit_encoding::feature::StoredFeature {
+    let data = git(repo, &["cat-file", "blob", &format!(":{path}")]);
+    geogit_encoding::feature::StoredFeature::from_msgpack(&data).unwrap()
+}
+
+fn feature_files_on_disk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_feature_files(&path, found);
-        } else {
+            found.extend(feature_files_on_disk(&path));
+        } else if [".table-dataset", "feature"]
+            .iter()
+            .all(|name| path.components().any(|part| part.as_os_str() == *name))
+        {
             found.push(path);
         }
     }
-}
-
-fn find_feature_file(dir: &Path) -> PathBuf {
-    let mut found = Vec::new();
-    collect_feature_files(dir, &mut found);
     found
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no feature file under {}", dir.display()))
 }
 
-fn stored_geometries(feature_dir: &Path) -> Vec<Vec<u8>> {
-    let mut paths = Vec::new();
-    collect_feature_files(feature_dir, &mut paths);
-    let mut geometries: Vec<Vec<u8>> = paths
+fn stored_geometries(repo: &Path, dataset: &str) -> Vec<Vec<u8>> {
+    let mut geometries: Vec<Vec<u8>> = feature_paths(repo, dataset)
         .iter()
         .map(|path| {
-            let feature =
-                geogit_encoding::feature::StoredFeature::from_msgpack(&fs::read(path).unwrap())
-                    .unwrap();
-            feature
+            stored_feature(repo, path)
                 .values
-                .iter()
+                .into_iter()
                 .find_map(|value| match value {
-                    geogit_encoding::value::ColumnValue::Geometry(data) => Some(data.clone()),
+                    geogit_encoding::value::ColumnValue::Geometry(data) => Some(data),
                     _ => None,
                 })
                 .expect("geometry was not stored as a msgpack extension")
@@ -345,10 +361,7 @@ fn test_import_gpkg_writes_kart_geometry_and_crs() {
     assert!(crs_path.exists(), "no crs definition written");
     assert_eq!(fs::read_to_string(&crs_path).unwrap(), "GEOGCS[\"WGS 84\"]");
 
-    let feature_path = find_feature_file(&repo.join("cities/.table-dataset/feature"));
-    let feature =
-        geogit_encoding::feature::StoredFeature::from_msgpack(&fs::read(&feature_path).unwrap())
-            .unwrap();
+    let feature = stored_feature(&repo, &feature_paths(&repo, "cities")[0]);
     let geometry = feature
         .values
         .iter()
@@ -399,7 +412,7 @@ fn test_checkout_stamps_the_working_copy_srs_id() {
         );
     }
 
-    let stored = stored_geometries(&repo.join("cities/.table-dataset/feature"));
+    let stored = stored_geometries(&repo, "cities");
     assert_eq!(stored.len(), working_copy_geometries.len());
     for geometry in &stored {
         assert_eq!(&geometry[4..8], &[0, 0, 0, 0]);
@@ -755,8 +768,8 @@ fn test_export_from_a_ref_leaves_the_working_tree_alone() {
     run(&repo, &["commit", "-m", "Import"]);
 
     fs::write(&description_path, "Uncommitted description").unwrap();
-    let removed_feature = find_feature_file(&repo.join("cities/.table-dataset/feature"));
-    fs::remove_file(&removed_feature).unwrap();
+    let removed_feature = feature_paths(&repo, "cities").remove(0);
+    git(&repo, &["update-index", "--force-remove", &removed_feature]);
 
     let exported = dir.path().join("from-ref.gpkg");
     let (_, stderr, success) = run(
@@ -776,7 +789,7 @@ fn test_export_from_a_ref_leaves_the_working_tree_alone() {
         "Uncommitted description"
     );
     assert!(
-        !removed_feature.exists(),
+        !feature_paths(&repo, "cities").contains(&removed_feature),
         "export --ref restored a removed feature"
     );
 
@@ -939,7 +952,7 @@ fn test_import_shapefile_with_a_custom_crs() {
         custom_srs_id
     );
 
-    for geometry in stored_geometries(&repo.join("places/.table-dataset/feature")) {
+    for geometry in stored_geometries(&repo, "places") {
         assert_eq!(&geometry[4..8], &[0, 0, 0, 0]);
     }
 }
@@ -1501,10 +1514,7 @@ fn test_resolve_with_file_writes_an_encoded_feature() {
     );
     assert!(success, "resolve failed: {stderr}");
 
-    let feature = geogit_encoding::feature::StoredFeature::from_msgpack(
-        &fs::read(repo.join(&conflict)).unwrap(),
-    )
-    .expect("resolved feature is not a MessagePack feature");
+    let feature = stored_feature(&repo, &conflict);
     let expected_geometry =
         geogit_encoding::geometry::wkt_to_gpkg_bytes("POINT(139.7 35.7)").unwrap();
     assert_eq!(
@@ -1623,12 +1633,11 @@ fn test_spatial_filter_excludes_features_outside_the_bbox() {
 
     let (_, stderr, success) = run(&repo, &["commit", "-m", "Import"]);
     assert!(success, "commit failed: {stderr}");
-    let mut feature_files = Vec::new();
-    collect_feature_files(
-        &repo.join("cities/.table-dataset/feature"),
-        &mut feature_files,
+    assert_eq!(
+        feature_paths(&repo, "cities").len(),
+        3,
+        "the tree keeps every feature"
     );
-    assert_eq!(feature_files.len(), 3, "the tree keeps every feature");
 
     fs::remove_file(&working_copy).unwrap();
     let (_, stderr, success) = run(&repo, &["checkout"]);
@@ -3085,4 +3094,181 @@ fn test_pointcloud_multiple_tiles() {
     let (stdout, _, success) = run(repo, &["pointcloud", "ls"]);
     assert!(success);
     assert!(stdout.contains("2 tile(s)"));
+}
+
+// ─── Feature Storage Tests ───────────────────────────────────────────────────
+
+#[test]
+fn test_features_are_in_git_and_never_on_disk() {
+    let dir = tempdir("features-off-disk");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    assert_eq!(feature_files_on_disk(&repo), Vec::<PathBuf>::new());
+
+    succeed(&repo, &["switch", "-c", "edits"]);
+    edit_working_copy(
+        &repo,
+        "UPDATE cities SET population = 5 WHERE fid = 1; DELETE FROM cities WHERE fid = 2;",
+    );
+    succeed(&repo, &["commit", "-m", "Edit"]);
+    succeed(&repo, &["switch", "master"]);
+    succeed(&repo, &["merge", "edits"]);
+    assert_eq!(feature_files_on_disk(&repo), Vec::<PathBuf>::new());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), b"");
+    let merged = [(1, 5), (3, 24870895)];
+    assert_eq!(committed_populations(&repo, "cities"), merged);
+
+    let clone = dir.path().join("clone");
+    succeed(
+        dir.path(),
+        &["clone", repo.to_str().unwrap(), clone.to_str().unwrap()],
+    );
+    succeed(&clone, &["checkout"]);
+    assert_eq!(feature_files_on_disk(&clone), Vec::<PathBuf>::new());
+    assert_eq!(git(&clone, &["status", "--porcelain"]), b"");
+    assert_eq!(working_copy_population_in(&clone, "clone.gpkg", 1), Some(5));
+}
+
+fn working_copy_population_in(repo: &Path, working_copy: &str, fid: i64) -> Option<i64> {
+    rusqlite::Connection::open(repo.join(working_copy))
+        .unwrap()
+        .query_row(
+            "SELECT population FROM cities WHERE fid = ?1",
+            [fid],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+#[test]
+fn test_conflicted_features_leave_the_disk_when_the_merge_ends() {
+    for end_of_merge in [
+        &[&["resolve", "--theirs"][..], &["merge", "--continue"]][..],
+        &[&["merge", "--abort"]],
+    ] {
+        let dir = tempdir("conflict-files");
+        let repo = repo_with_conflicted_merge(
+            &dir,
+            "UPDATE cities SET population = 11",
+            "UPDATE cities SET population = 21",
+        );
+        let stderr = refused(&repo, &["checkout"]);
+        assert!(stderr.contains("is in conflict"), "{stderr}");
+
+        for args in end_of_merge {
+            succeed(&repo, args);
+        }
+
+        assert_eq!(feature_files_on_disk(&repo), Vec::<PathBuf>::new());
+        assert_eq!(git(&repo, &["status", "--porcelain"]), b"");
+        succeed(&repo, &["checkout"]);
+    }
+}
+
+#[test]
+fn test_repositories_with_feature_files_on_disk_are_converted() {
+    let dir = tempdir("convert");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    git(&repo, &["sparse-checkout", "disable"]);
+    let on_disk = feature_files_on_disk(&repo);
+    assert_eq!(on_disk.len(), 3);
+    // uncommitted imports of older versions are files that git does not track
+    let cities = repo.join("cities");
+    let towns = repo.join("towns");
+    for path in feature_files_on_disk(&cities) {
+        let copy = towns.join(path.strip_prefix(&cities).unwrap());
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::copy(&path, copy).unwrap();
+    }
+    for file_name in ["schema.json", "path-structure.json", "title"] {
+        let meta = ".table-dataset/meta";
+        fs::create_dir_all(towns.join(meta)).unwrap();
+        fs::copy(
+            cities.join(meta).join(file_name),
+            towns.join(meta).join(file_name),
+        )
+        .unwrap();
+    }
+    fs::remove_file(&on_disk[0]).unwrap();
+
+    let (_, stderr, success) = run(&repo, &["status"]);
+    assert!(
+        success && stderr.contains("Moving the feature files"),
+        "{stderr}"
+    );
+    assert_eq!(feature_files_on_disk(&repo), Vec::<PathBuf>::new());
+    assert_eq!(feature_paths(&repo, "cities").len(), 2);
+    assert_eq!(feature_paths(&repo, "towns").len(), 3);
+
+    let (_, stderr, success) = run(&repo, &["commit", "-m", "Converted"]);
+    assert!(success && !stderr.contains("Moving"), "{stderr}");
+    assert_eq!(committed_populations(&repo, "cities").len(), 2);
+    let info = succeed(&repo, &["data", "info", "towns"]);
+    assert!(info.contains("Features: 3"), "{info}");
+}
+
+#[test]
+fn test_features_whose_paths_differ_only_in_case_are_all_stored() {
+    let dir = tempdir("path-case");
+    let repo = empty_repo(&dir);
+    // keys 64 apart are in directories A to Z and then a to z
+    let source = test_gpkg_changed_by(
+        &dir,
+        "many.gpkg",
+        "DELETE FROM cities;
+         WITH RECURSIVE keys(fid) AS (SELECT 1 UNION ALL SELECT fid + 1 FROM keys WHERE fid < 5000)
+         INSERT INTO cities SELECT fid, 'city ' || fid, fid * 2, NULL FROM keys;",
+    );
+    succeed(&repo, &["import", &source]);
+    succeed(&repo, &["commit", "-m", "Import"]);
+    edit_working_copy(&repo, "UPDATE cities SET population = fid * 3");
+    succeed(&repo, &["commit", "-m", "Edit every feature"]);
+
+    let expected: Vec<(i64, i64)> = (1..=5000).map(|fid| (fid, fid * 3)).collect();
+    assert_eq!(committed_populations(&repo, "cities"), expected);
+    succeed(&repo, &["reset", "HEAD~1"]);
+    assert_eq!(working_copy_population(&repo, "cities", 4999), Some(9998));
+}
+
+#[test]
+fn test_restore_drops_features_added_after_the_source_commit() {
+    let dir = tempdir("restore-older");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    edit_working_copy(
+        &repo,
+        "INSERT INTO cities (name, population) VALUES ('Osaka', 7);
+         UPDATE cities SET population = 5 WHERE fid = 1;",
+    );
+    succeed(&repo, &["commit", "-m", "Osaka"]);
+
+    succeed(&repo, &["restore", "cities", "--source", "HEAD~1"]);
+    assert_eq!(working_copy_population(&repo, "cities", 4), None);
+    succeed(&repo, &["commit", "-m", "Restored"]);
+
+    let original = [(1, 13960000), (2, 11034555), (3, 24870895)];
+    assert_eq!(committed_populations(&repo, "cities"), original);
+    let stderr = refused(&repo, &["restore", "towns"]);
+    assert!(
+        stderr.contains("towns is not a dataset at HEAD"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn test_reset_discards_an_uncommitted_import_and_merge_refuses_it() {
+    let dir = tempdir("uncommitted-import");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    succeed(&repo, &["branch", "other"]);
+    let source = format!("GPKG:{}", dir.path().join("data.gpkg").display());
+    succeed(&repo, &["import", &source, "--name", "towns"]);
+
+    let stderr = refused(&repo, &["merge", "other"]);
+    assert!(stderr.contains("is not committed"), "{stderr}");
+    succeed(&repo, &["reset"]);
+
+    let datasets = succeed(&repo, &["data", "ls"]);
+    assert!(
+        datasets.contains("cities") && !datasets.contains("towns"),
+        "{datasets}"
+    );
+    succeed(&repo, &["merge", "other"]);
 }

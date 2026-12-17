@@ -4,9 +4,9 @@ use geogit_encoding::feature::StoredFeature;
 use geogit_encoding::legend::Legend;
 use geogit_encoding::value::ColumnValue;
 
-use crate::Repository;
+use crate::{FEATURE_DIR, Repository};
 
-/// Builder for constructing dataset tree structures on disk.
+/// Builder for constructing dataset tree structures.
 pub struct TreeBuilder<'a> {
     repo: &'a Repository,
 }
@@ -16,28 +16,25 @@ impl<'a> TreeBuilder<'a> {
         Self { repo }
     }
 
-    /// Write a dataset's tree structure to the working directory.
-    ///
-    /// Creates the .table-dataset layout with meta/ and feature/ subtrees.
+    /// Write a dataset's meta files to the working directory and stage it with its features.
     pub fn import_dataset(
         &self,
         dataset_path: &str,
         meta: &DatasetMeta,
         features: &[(Vec<ColumnValue>, StoredFeature)],
     ) -> Result<()> {
-        let base = self.repo.workdir.join(dataset_path).join(".table-dataset");
-        let meta_dir = base.join("meta");
-        let feature_dir = base.join("feature");
+        self.repo.keep_features_out_of_worktree()?;
+        let meta_path = format!("{dataset_path}/.table-dataset/meta");
+        let meta_dir = self.repo.workdir.join(&meta_path);
         let legend_dir = meta_dir.join("legend");
 
-        for replaced in [&feature_dir, &legend_dir, &meta_dir.join("crs")] {
+        for replaced in [&legend_dir, &meta_dir.join("crs")] {
             if replaced.exists() {
                 std::fs::remove_dir_all(replaced)
                     .with_context(|| format!("remove {}", replaced.display()))?;
             }
         }
         std::fs::create_dir_all(&legend_dir).context("create legend dir")?;
-        std::fs::create_dir_all(&feature_dir).context("create feature dir")?;
 
         // Write meta/title
         std::fs::write(meta_dir.join("title"), &meta.title).context("write title")?;
@@ -77,18 +74,13 @@ impl<'a> TreeBuilder<'a> {
         std::fs::write(legend_dir.join(&legend_hash), legend.to_msgpack())
             .context("write legend")?;
 
-        // Write features
-        for (pk, feature) in features {
-            let rel_path = meta.path_structure.feature_path(pk);
-            let full_path = feature_dir.join(&rel_path);
-            if let Some(parent) = full_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create dir for feature {rel_path}"))?;
-            }
-            std::fs::write(&full_path, feature.to_msgpack())
-                .with_context(|| format!("write feature {rel_path}"))?;
-        }
-
-        Ok(())
+        let feature_dir = format!("{dataset_path}/{FEATURE_DIR}");
+        let feature_files = features.iter().map(|(pk, feature)| {
+            let path = meta.path_structure.feature_path(pk);
+            (format!("{feature_dir}/{path}"), feature.to_msgpack())
+        });
+        self.repo
+            .stage_files(std::slice::from_ref(&feature_dir), feature_files)?;
+        self.repo.stage_worktree_paths(&[meta_path])
     }
 }

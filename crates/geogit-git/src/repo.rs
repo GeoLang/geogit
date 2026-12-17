@@ -1,8 +1,14 @@
-use std::io::Write;
+use std::collections::HashSet;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+
+pub const FEATURE_DIR: &str = ".table-dataset/feature";
+
+// git reads `:path` as the version of a file in the index
+pub const INDEX: &str = "";
 
 /// A GeoGit repository wrapping a git repository.
 pub struct Repository {
@@ -59,6 +65,165 @@ impl Repository {
         Ok(PathBuf::from(
             String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']),
         ))
+    }
+
+    fn git(&self, args: &[&str], stdin: &[u8]) -> Result<String> {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(&self.workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("failed to run git {}", args.join(" ")))?;
+        let mut child_stdin = child.stdin.take().context("git has no stdin")?;
+        let (written, output) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || child_stdin.write_all(stdin));
+            (writer.join(), child.wait_with_output())
+        });
+        let output = output.context("failed to read git output")?;
+        if !output.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        written
+            .map_err(|_| anyhow::anyhow!("git writer thread panicked"))?
+            .context("failed to write to git")?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn sparse_checkout_patterns(&self) -> Result<Option<String>> {
+        let is_sparse = self.git(
+            &[
+                "config",
+                "--type=bool",
+                "--default=false",
+                "--get",
+                "core.sparseCheckout",
+            ],
+            b"",
+        )?;
+        let patterns_path = self.git_dir()?.join(SPARSE_CHECKOUT_FILE);
+        if is_sparse.trim() != "true" || !patterns_path.exists() {
+            return Ok(None);
+        }
+        let patterns = std::fs::read_to_string(&patterns_path)
+            .with_context(|| format!("failed to read {}", patterns_path.display()))?;
+        Ok(Some(patterns))
+    }
+
+    pub fn keeps_features_out_of_worktree(&self) -> Result<bool> {
+        let patterns = self.sparse_checkout_patterns()?;
+        Ok(patterns.is_some_and(|patterns| patterns.lines().any(|line| line == FEATURES_PATTERN)))
+    }
+
+    pub fn keep_features_out_of_worktree(&self) -> Result<()> {
+        if self.keeps_features_out_of_worktree()? {
+            return Ok(());
+        }
+        let other_patterns = self
+            .sparse_checkout_patterns()?
+            .unwrap_or_else(|| "/*".to_string());
+        self.git(
+            &["sparse-checkout", "set", "--no-cone", "--stdin"],
+            format!("{}\n{FEATURES_PATTERN}\n", other_patterns.trim_end()).as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    fn remove_features_from_worktree(&self) -> Result<()> {
+        self.git(&["sparse-checkout", "reapply"], b"")?;
+        Ok(())
+    }
+
+    pub fn stage_worktree_paths(&self, paths: &[String]) -> Result<()> {
+        self.git(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--all",
+                // git add skips paths outside the sparse checkout without this
+                "--sparse",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            paths.join("\0").as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    pub fn stage_files(
+        &self,
+        removed_paths: &[String],
+        written_files: impl Iterator<Item = (String, Vec<u8>)>,
+    ) -> Result<()> {
+        let index_tree = self.git(&["write-tree"], b"")?;
+        let mut child = Command::new("git")
+            // feature paths are base64, and git folds their case on windows and macos
+            .args(["-c", "core.ignorecase=false"])
+            .args(["fast-import", "--quiet", "--force", "--done"])
+            .current_dir(&self.workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to run git fast-import")?;
+        let child_stdin = child.stdin.take().context("git fast-import has no stdin")?;
+        let written = write_fast_import_stream(
+            BufWriter::new(child_stdin),
+            index_tree.trim(),
+            removed_paths,
+            written_files,
+        );
+        let output = child
+            .wait_with_output()
+            .context("failed to read git fast-import output")?;
+        if !output.status.success() {
+            bail!(
+                "git fast-import failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        written.context("failed to write to git fast-import")?;
+
+        self.git(
+            &["read-tree", "-m", "-u", &format!("{STAGED_REF}^{{tree}}")],
+            b"",
+        )?;
+        self.git(&["update-ref", "-d", STAGED_REF], b"")?;
+        Ok(())
+    }
+
+    pub fn list_index_files(&self, directory: &str) -> Result<Vec<String>> {
+        let listing = self.git(
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                // unmerged files are listed once per version without this
+                "--deduplicate",
+                "-z",
+                "--",
+                directory,
+            ],
+            b"",
+        )?;
+        Ok(listing.split_terminator('\0').map(str::to_string).collect())
+    }
+
+    pub fn has_staged_changes(&self) -> Result<bool> {
+        let status = Command::new("git")
+            .args(["diff", "--cached", "--quiet"])
+            .current_dir(&self.workdir)
+            .status()
+            .context("failed to run git diff")?;
+        match status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => bail!("git diff --cached failed: {status}"),
+        }
     }
 
     pub fn merge_in_progress(&self) -> Result<bool> {
@@ -179,27 +344,13 @@ impl Repository {
             );
         }
 
-        let output = Command::new("git")
-            .args(["commit", "-m", message])
-            .current_dir(&self.workdir)
-            .output()
-            .context("failed to run git commit")?;
-
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stdout.contains("nothing to commit") || stderr.contains("nothing to commit") {
-                return Ok("nothing to commit".into());
-            }
-            let reason = if stderr.trim().is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            bail!("git commit failed: {reason}");
+        if !self.has_staged_changes()? && !self.merge_in_progress()? {
+            return Ok("nothing to commit".into());
         }
-
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        // git commit prints a line for every added file without this
+        self.git(&["commit", "--quiet", "-m", message], b"")?;
+        let commit = self.git(&["log", "-1", "--format=[%h] %s"], b"")?;
+        Ok(commit.trim().to_string())
     }
 
     /// Push to a remote.
@@ -247,7 +398,7 @@ impl Repository {
     /// Clone a remote repository.
     pub fn clone_repo(url: &str, dest: &Path) -> Result<Self> {
         let output = Command::new("git")
-            .args(["clone", url, &dest.to_string_lossy()])
+            .args(["clone", "--no-checkout", url, &dest.to_string_lossy()])
             .output()
             .context("failed to run git clone")?;
 
@@ -255,9 +406,14 @@ impl Repository {
             bail!("clone failed: {}", String::from_utf8_lossy(&output.stderr));
         }
 
-        Ok(Self {
+        let repo = Self {
             workdir: dest.to_path_buf(),
-        })
+        };
+        repo.keep_features_out_of_worktree()?;
+        if repo.head_tree("")?.is_some() {
+            repo.git(&["checkout", "--quiet"], b"")?;
+        }
+        Ok(repo)
     }
 
     /// Add a remote.
@@ -407,20 +563,41 @@ impl Repository {
         Ok(())
     }
 
-    /// Checkout a specific file/path from a ref.
-    pub fn checkout_path(&self, reference: &str, path: &str) -> Result<()> {
-        let output = Command::new("git")
-            .args(["checkout", reference, "--", path])
-            .current_dir(&self.workdir)
-            .output()
-            .context("failed to run git checkout")?;
-
-        if !output.status.success() {
-            bail!(
-                "checkout failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+    pub fn restore_dataset(&self, reference: &str, dataset: &str) -> Result<()> {
+        let dataset_dir = format!("{dataset}/.table-dataset");
+        self.git(
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{reference}:{dataset_dir}"),
+            ],
+            b"",
+        )
+        .with_context(|| format!("{dataset} is not a dataset at {reference}"))?;
+        self.git(
+            &[
+                "--literal-pathspecs",
+                "reset",
+                "--quiet",
+                reference,
+                "--",
+                &format!("{dataset}/{FEATURE_DIR}"),
+            ],
+            b"",
+        )?;
+        self.git(
+            &[
+                "--literal-pathspecs",
+                "restore",
+                &format!("--source={reference}"),
+                "--staged",
+                "--worktree",
+                "--",
+                &format!("{dataset_dir}/meta"),
+            ],
+            b"",
+        )?;
         Ok(())
     }
 
@@ -604,46 +781,33 @@ impl Repository {
             .collect())
     }
 
-    pub fn take_conflict_version(&self, path: &str, version: ConflictVersion) -> Result<()> {
-        let unmerged = Command::new("git")
-            .args(["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"])
-            .arg(path)
-            .current_dir(&self.workdir)
-            .output()
-            .context("failed to run git ls-files")?;
-        if !unmerged.status.success() {
-            bail!(
-                "git ls-files failed: {}",
-                String::from_utf8_lossy(&unmerged.stderr)
-            );
-        }
-
+    pub fn take_conflict_version(&self, paths: &[String], version: ConflictVersion) -> Result<()> {
         // ls-files prints "mode hash stage<tab>path" for each version git has
+        let unmerged = self.git(&["ls-files", "--unmerged", "-z"], b"")?;
         let stage = version as u8;
-        let version_exists = String::from_utf8_lossy(&unmerged.stdout)
+        let paths_with_version: HashSet<&str> = unmerged
             .split('\0')
             .filter_map(|entry| entry.split_once('\t'))
-            .any(|(version, _)| version.ends_with(&format!(" {stage}")));
-        if !version_exists {
-            return self.remove_worktree_file(path);
-        }
+            .filter(|(version, _)| version.ends_with(&format!(" {stage}")))
+            .map(|(_, path)| path)
+            .collect();
+        let (present, deleted): (Vec<&str>, Vec<&str>) = paths
+            .iter()
+            .map(String::as_str)
+            .partition(|path| paths_with_version.contains(path));
 
-        let output = Command::new("git")
-            .args([
+        self.git(
+            &[
                 "checkout-index",
                 "--force",
                 &format!("--stage={stage}"),
-                "--",
-            ])
-            .arg(path)
-            .current_dir(&self.workdir)
-            .output()
-            .context("failed to run git checkout-index")?;
-        if !output.status.success() {
-            bail!(
-                "git checkout-index failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+                "-z",
+                "--stdin",
+            ],
+            present.join("\0").as_bytes(),
+        )?;
+        for path in deleted {
+            self.remove_worktree_file(path)?;
         }
         Ok(())
     }
@@ -658,23 +822,19 @@ impl Repository {
     }
 
     /// Mark conflicts as resolved by staging files.
-    pub fn resolve_conflicts(&self, paths: &[&str]) -> Result<()> {
-        let mut args = vec!["add"];
-        args.extend(paths);
-
-        let output = Command::new("git")
-            .args(&args)
-            .current_dir(&self.workdir)
-            .output()
-            .context("failed to run git add")?;
-
-        if !output.status.success() {
-            bail!(
-                "resolve failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+    pub fn resolve_conflicts(&self, paths: &[String]) -> Result<()> {
+        let (present, deleted): (Vec<String>, Vec<String>) = paths
+            .iter()
+            .cloned()
+            .partition(|path| self.workdir.join(path).exists());
+        if !present.is_empty() {
+            self.stage_worktree_paths(&present)?;
         }
-        Ok(())
+        self.git(
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            deleted.join("\0").as_bytes(),
+        )?;
+        self.remove_features_from_worktree()
     }
 
     /// Abort an in-progress merge.
@@ -691,7 +851,7 @@ impl Repository {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        Ok(())
+        self.remove_features_from_worktree()
     }
 
     /// Get log entries.
@@ -753,6 +913,44 @@ impl Repository {
 
         Ok(entries)
     }
+}
+
+const SPARSE_CHECKOUT_FILE: &str = "info/sparse-checkout";
+const FEATURES_PATTERN: &str = "!/**/.table-dataset/feature/";
+const STAGED_REF: &str = "refs/geogit/staged";
+
+fn write_fast_import_stream(
+    mut stream: impl Write,
+    base_tree: &str,
+    removed_paths: &[String],
+    written_files: impl Iterator<Item = (String, Vec<u8>)>,
+) -> std::io::Result<()> {
+    let quoted = |path: &str| {
+        let escaped = path
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        format!("\"{escaped}\"")
+    };
+    write!(
+        stream,
+        "commit {STAGED_REF}\ncommitter ggt <ggt> 0 +0000\ndata 0\nM 040000 {base_tree} \"\"\n"
+    )?;
+    for path in removed_paths {
+        writeln!(stream, "D {}", quoted(path))?;
+    }
+    for (path, data) in written_files {
+        writeln!(
+            stream,
+            "M 100644 inline {}\ndata {}",
+            quoted(&path),
+            data.len()
+        )?;
+        stream.write_all(&data)?;
+        writeln!(stream)?;
+    }
+    writeln!(stream, "done")?;
+    stream.flush()
 }
 
 #[derive(Debug, Clone, Copy)]

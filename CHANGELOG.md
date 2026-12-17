@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-17: Feature files are in git's pack files and index, and no longer on
+  disk. The layout inside git is unchanged. A conflicted feature is on disk
+  until the merge ends. `ggt` converts an existing repository the first time it
+  runs there. For 100,000 points the repository is 26 MB instead of 788 MB, and
+  import plus the first commit takes 2 seconds instead of 17. Needs git 2.35.
+- 2026-12-17: Committing an edit to every one of 100,000 features takes 4
+  seconds instead of 320.
+- 2026-12-17: `ggt commit` prints the commit and its message without a line for
+  each feature. `ggt reset` discards an import that is not committed, and
+  `ggt merge` and `ggt pull` refuse while there is one.
 - 2026-12-01: Building needs Rust 1.89. The bundled SQLite is 3.54.1, which
   fixes CVE-2026-119375.
 - 2026-11-04: CI and the release workflow call the reusable workflows in
@@ -24,6 +34,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: `ggt restore` drops features added after the source commit. They
+  used to stay.
+- 2026-12-17: Features whose paths differ only in case are all stored on Windows
+  and macOS.
 - 2026-12-17: The working copy records the git tree each dataset was built
   from. `ggt commit` refuses edits to a dataset that plain git changed since,
   and `ggt status` lists it as out of date. Such a commit used to undo the

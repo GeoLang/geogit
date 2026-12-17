@@ -171,20 +171,23 @@ impl GeoPackageWorkingCopy {
         }
     }
 
-    /// Name of the table's primary key column.
-    fn pk_column(&self, table_name: &str) -> Result<String> {
+    /// Name and declared type of the table's primary key column.
+    fn pk_column(&self, table_name: &str) -> Result<(String, String)> {
         let mut stmt = self
             .conn
             .prepare(&format!("PRAGMA table_info(\"{table_name}\")"))?;
         let mut rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+            Ok((
+                (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                row.get::<_, i64>(5)?,
+            ))
         })?;
         match rows.find_map(|r| match r {
-            Ok((name, pk)) if pk != 0 => Some(Ok(name)),
+            Ok((column, pk)) if pk != 0 => Some(Ok(column)),
             Ok(_) => None,
             Err(e) => Some(Err(e)),
         }) {
-            Some(name) => Ok(name?),
+            Some(column) => Ok(column?),
             None => bail!("table {table_name} has no primary key column"),
         }
     }
@@ -202,12 +205,17 @@ impl GeoPackageWorkingCopy {
     fn read_row(
         &self,
         table_name: &str,
-        pk_column: &str,
+        (pk_column, pk_type): (&str, &str),
         pk: &str,
     ) -> Result<Option<HashMap<String, ColumnValue>>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT * FROM \"{table_name}\" WHERE CAST(\"{pk_column}\" AS TEXT) = ?1"
-        ))?;
+        // sqlite reads the whole table for each key when the key column is inside a CAST
+        let key = match pk_type {
+            "INTEGER" | "TEXT" => format!("\"{pk_column}\""),
+            _ => format!("CAST(\"{pk_column}\" AS TEXT)"),
+        };
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!("SELECT * FROM \"{table_name}\" WHERE {key} = ?1"))?;
         let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let mut rows = stmt.query([pk])?;
         let Some(row) = rows.next()? else {
@@ -424,11 +432,11 @@ impl WorkingCopy for GeoPackageWorkingCopy {
         if changes.is_empty() {
             return Ok(Vec::new());
         }
-        let pk_column = self.pk_column(&table_name)?;
+        let (pk_column, pk_type) = self.pk_column(&table_name)?;
 
         let mut deltas = Vec::new();
         for change in changes {
-            let new = self.read_row(&table_name, &pk_column, &change.pk)?;
+            let new = self.read_row(&table_name, (&pk_column, &pk_type), &change.pk)?;
             let old = self
                 .tracker
                 .old_values(&self.conn, &table_name, &change.pk)?;
