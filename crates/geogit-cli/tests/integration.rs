@@ -1947,6 +1947,272 @@ fn test_a_cloned_repository_cannot_choose_the_working_copy_path() {
     );
 }
 
+fn empty_repo(dir: &TempDir) -> PathBuf {
+    let repo = dir.path().join("repo");
+    succeed(dir.path(), &["init", repo.to_str().unwrap()]);
+    setup_git_config(&repo);
+    repo
+}
+
+fn test_gpkg_changed_by(dir: &TempDir, file_name: &str, sql: &str) -> String {
+    let path = dir.path().join(file_name);
+    create_test_gpkg(&path);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+    format!("GPKG:{}", path.display())
+}
+
+fn exported_geojson(repo: &Path, dataset: &str) -> Vec<serde_json::Value> {
+    let path = repo.parent().unwrap().join("exported.geojson");
+    succeed(repo, &["export", dataset, path.to_str().unwrap()]);
+    let collection: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    collection["features"].as_array().unwrap().clone()
+}
+
+#[test]
+fn test_import_shapefile_keeps_every_part_and_hole() {
+    use shapefile::PolygonRing::{Inner, Outer};
+    let dir = tempdir("import-shp-multipart");
+    let repo = empty_repo(&dir);
+    let square = |min: f64, max: f64| {
+        [(min, min), (min, max), (max, max), (max, min), (min, min)]
+            .map(|(x, y)| shapefile::Point::new(x, y))
+            .to_vec()
+    };
+    let shp = dir.path().join("islands.shp");
+    let table = shapefile::dbase::TableWriterBuilder::new()
+        .add_character_field(shapefile::dbase::FieldName::try_from("name").unwrap(), 50);
+    let mut writer = shapefile::Writer::from_path(&shp, table).unwrap();
+    let mut record = shapefile::dbase::Record::default();
+    record.insert(
+        "name".to_string(),
+        shapefile::dbase::FieldValue::Character(Some("islands".to_string())),
+    );
+    // the hole belongs to the first island although it follows the second
+    let islands = shapefile::Polygon::with_rings(vec![
+        Outer(square(0.0, 10.0)),
+        Outer(square(20.0, 30.0)),
+        Inner(square(4.0, 6.0)),
+    ]);
+    writer.write_shape_and_record(&islands, &record).unwrap();
+    drop(writer);
+
+    let (_, stderr, success) = run(&repo, &["import", &format!("SHP:{}", shp.display())]);
+    assert!(success, "{stderr}");
+    assert!(stderr.contains("no .prj"), "{stderr}");
+
+    let geometry = &exported_geojson(&repo, "islands")[0]["geometry"];
+    assert_eq!(geometry["type"], "MultiPolygon");
+    let rings_per_part: Vec<usize> = geometry["coordinates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part.as_array().unwrap().len())
+        .collect();
+    assert_eq!(rings_per_part, [2, 1]);
+}
+
+#[test]
+fn test_import_over_a_dataset_needs_replace() {
+    let dir = tempdir("import-replace");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    let source = test_gpkg_changed_by(
+        &dir,
+        "newer.gpkg",
+        "DELETE FROM cities WHERE fid = 2;
+         UPDATE cities SET population = 5 WHERE fid = 1;",
+    );
+
+    let stderr = refused(&repo, &["import", &source]);
+    assert!(stderr.contains("--replace"), "{stderr}");
+
+    succeed(&repo, &["import", &source, "--replace"]);
+    succeed(&repo, &["commit", "-m", "Newer"]);
+    assert_eq!(
+        committed_populations(&repo, "cities"),
+        [(1, 5), (3, 24870895)]
+    );
+    let changed = succeed(&repo, &["diff", "HEAD~1", "HEAD", "--stat"]);
+    assert!(
+        changed.contains("cities: 0 added, 1 modified, 1 deleted"),
+        "{changed}"
+    );
+}
+
+#[test]
+fn test_import_refuses_one_name_for_two_tables() {
+    let dir = tempdir("import-two-tables");
+    let repo = empty_repo(&dir);
+    let source = test_gpkg_changed_by(
+        &dir,
+        "two.gpkg",
+        "CREATE TABLE towns (fid INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO gpkg_contents (table_name, data_type) VALUES ('towns', 'attributes');",
+    );
+
+    let stderr = refused(&repo, &["import", &source, "--name", "places"]);
+
+    assert!(stderr.contains("cities, towns"), "{stderr}");
+    assert!(!repo.join("places").exists());
+}
+
+#[test]
+fn test_changing_a_primary_key_moves_the_feature() {
+    let dir = tempdir("change-key");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    edit_working_copy(&repo, "UPDATE cities SET fid = 9 WHERE fid = 1");
+
+    succeed(&repo, &["commit", "-m", "Move"]);
+
+    assert_eq!(
+        committed_populations(&repo, "cities"),
+        [(2, 11034555), (3, 24870895), (9, 13960000)]
+    );
+}
+
+#[test]
+fn test_diff_reads_ranges_and_refuses_bad_refs() {
+    let dir = tempdir("diff-refs");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    edit_working_copy(&repo, "UPDATE cities SET population = 5 WHERE fid = 1");
+    succeed(&repo, &["commit", "-m", "Edit"]);
+
+    let stdout = succeed(&repo, &["diff", "HEAD~1..HEAD", "--stat"]);
+    assert!(stdout.contains("1 modified"), "{stdout}");
+    refused(&repo, &["diff", "master", "no-such-branch"]);
+    let stderr = refused(&repo, &["diff", "HEAD~1"]);
+    assert!(stderr.contains("HEAD~1..HEAD"), "{stderr}");
+}
+
+#[test]
+fn test_export_over_an_older_export_drops_deleted_features() {
+    let dir = tempdir("export-twice");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    let exported = dir.path().join("exported.gpkg");
+    succeed(&repo, &["export", "cities", exported.to_str().unwrap()]);
+    edit_working_copy(&repo, "DELETE FROM cities WHERE fid = 2");
+    succeed(&repo, &["commit", "-m", "Delete"]);
+
+    succeed(&repo, &["export", "cities", exported.to_str().unwrap()]);
+
+    let rows: i64 = rusqlite::Connection::open(&exported)
+        .unwrap()
+        .query_row("SELECT count(*) FROM cities", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 2);
+}
+
+#[test]
+fn test_layer_with_a_dash_a_text_key_and_dates_round_trips() {
+    let dir = tempdir("odd-layer");
+    let repo = empty_repo(&dir);
+    let source = test_gpkg_changed_by(
+        &dir,
+        "roads.gpkg",
+        "CREATE TABLE \"joe's roads-2024\" (code TEXT PRIMARY KEY, opened DATE, seen DATETIME);
+         INSERT INTO \"joe's roads-2024\" VALUES ('A1', '2024-05-06', '2024-05-06T07:08:09Z');
+         DELETE FROM gpkg_geometry_columns;
+         UPDATE gpkg_contents SET table_name = 'joe''s roads-2024', identifier = 'roads';
+         DROP TABLE cities;",
+    );
+    succeed(&repo, &["import", &source]);
+    succeed(&repo, &["commit", "-m", "Roads"]);
+
+    let working_copy = rusqlite::Connection::open(repo.join("repo.gpkg")).unwrap();
+    let types: Vec<String> = working_copy
+        .prepare("SELECT type FROM pragma_table_info('joe''s roads-2024')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|column_type| column_type.unwrap())
+        .collect();
+    assert_eq!(types, ["TEXT", "DATE", "DATETIME"]);
+    drop(working_copy);
+
+    edit_working_copy(
+        &repo,
+        "INSERT INTO \"joe's roads-2024\" VALUES ('B2', '2025-01-02', NULL)",
+    );
+    succeed(&repo, &["commit", "-m", "B2"]);
+    let mut codes: Vec<String> = exported_geojson(&repo, "joe's roads-2024")
+        .iter()
+        .map(|feature| feature["properties"]["code"].as_str().unwrap().to_string())
+        .collect();
+    codes.sort();
+    assert_eq!(codes, ["A1", "B2"]);
+}
+
+#[test]
+fn test_geojson_export_refuses_projected_coordinates() {
+    let dir = tempdir("geojson-crs");
+    let repo = empty_repo(&dir);
+    let source = test_gpkg_changed_by(
+        &dir,
+        "projected.gpkg",
+        "INSERT INTO gpkg_spatial_ref_sys VALUES ('NZTM', 2193, 'EPSG', 2193, 'PROJCS[\"NZTM\"]', NULL);
+         UPDATE gpkg_geometry_columns SET srs_id = 2193;",
+    );
+    succeed(&repo, &["import", &source]);
+
+    let json = dir.path().join("out.geojson");
+    let stderr = refused(&repo, &["export", "cities", json.to_str().unwrap()]);
+
+    assert!(stderr.contains("EPSG:2193"), "{stderr}");
+    assert!(!json.exists());
+}
+
+#[test]
+fn test_renaming_a_column_keeps_its_stored_values() {
+    let dir = tempdir("rename-column");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    edit_working_copy(
+        &repo,
+        "ALTER TABLE cities RENAME COLUMN population TO people;
+         UPDATE cities SET name = 'Edo' WHERE fid = 1;",
+    );
+
+    succeed(&repo, &["commit", "-m", "Rename"]);
+
+    assert_eq!(
+        committed_populations(&repo, "cities"),
+        [(1, 13960000), (2, 11034555), (3, 24870895)]
+    );
+    let names: Vec<String> = exported_geojson(&repo, "cities")
+        .iter()
+        .map(|feature| feature["properties"]["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"Edo".to_string()), "{names:?}");
+}
+
+#[test]
+fn test_commit_refuses_edits_to_an_outdated_working_copy() {
+    let dir = tempdir("outdated-wc");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    succeed(&repo, &["switch", "-c", "feature"]);
+    edit_working_copy(&repo, "UPDATE cities SET population = 5 WHERE fid = 1");
+    succeed(&repo, &["commit", "-m", "Feature"]);
+
+    let switched = Command::new("git")
+        .args(["switch", "master"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(switched.status.success());
+    let status = succeed(&repo, &["status"]);
+    assert!(status.contains("cities/ is out of date"), "{status}");
+    edit_working_copy(&repo, "UPDATE cities SET name = 'Edo' WHERE fid = 1");
+    let stderr = refused(&repo, &["commit", "-m", "Edo"]);
+    assert!(stderr.contains("git changed cities"), "{stderr}");
+
+    succeed(&repo, &["reset"]);
+    assert_eq!(working_copy_population(&repo, "cities", 1), Some(13960000));
+    let status = succeed(&repo, &["status"]);
+    assert!(!status.contains("out of date"), "{status}");
+}
+
 #[test]
 fn test_lfs_commands_graceful() {
     // LFS commands should not crash even without git-lfs installed

@@ -62,49 +62,53 @@ impl ChangeTracker {
         table_name: &str,
         pk_column: &str,
     ) -> rusqlite::Result<()> {
-        // INSERT trigger
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS _geogit_ins_{table_name}
-             AFTER INSERT ON \"{table_name}\"
-             BEGIN
-                 INSERT INTO {track} (table_name, pk, change_type)
-                 VALUES ('{table_name}', CAST(NEW.\"{pk_column}\" AS TEXT), 'I');
-             END",
-            track = self.tracking_table,
-        ))?;
+        let table_literal = table_name.replace('\'', "''");
+        let track = |key: &str, change_type: &str| {
+            format!(
+                "INSERT INTO {} (table_name, pk, change_type)
+                 VALUES ('{table_literal}', CAST({key}.\"{pk_column}\" AS TEXT), '{change_type}');",
+                self.tracking_table
+            )
+        };
+        let save_old_row = self.save_old_row(conn, table_name, pk_column)?;
+        let same_key = format!("OLD.\"{pk_column}\" IS NEW.\"{pk_column}\"");
 
-        // UPDATE trigger: key the old row by the new pk, matching the tracking row
-        let save_old_on_update = self.save_old_row(conn, table_name, pk_column, "NEW")?;
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS _geogit_upd_{table_name}
-             AFTER UPDATE ON \"{table_name}\"
-             BEGIN
-                 {save_old_on_update}
-                 INSERT INTO {track} (table_name, pk, change_type)
-                 VALUES ('{table_name}', CAST(NEW.\"{pk_column}\" AS TEXT), 'U');
-             END",
-            track = self.tracking_table,
-        ))?;
-
-        // DELETE trigger
-        let save_old_on_delete = self.save_old_row(conn, table_name, pk_column, "OLD")?;
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS _geogit_del_{table_name}
-             AFTER DELETE ON \"{table_name}\"
-             BEGIN
-                 {save_old_on_delete}
-                 INSERT INTO {track} (table_name, pk, change_type)
-                 VALUES ('{table_name}', CAST(OLD.\"{pk_column}\" AS TEXT), 'D');
-             END",
-            track = self.tracking_table,
-        ))?;
-
+        for (name, event, condition, body) in [
+            ("ins", "INSERT", String::new(), track("NEW", "I")),
+            (
+                "upd",
+                "UPDATE",
+                format!("WHEN {same_key}"),
+                format!("{save_old_row}\n{}", track("NEW", "U")),
+            ),
+            (
+                "key",
+                "UPDATE",
+                format!("WHEN NOT ({same_key})"),
+                format!(
+                    "{save_old_row}\n{}\n{}",
+                    track("OLD", "D"),
+                    track("NEW", "I")
+                ),
+            ),
+            (
+                "del",
+                "DELETE",
+                String::new(),
+                format!("{save_old_row}\n{}", track("OLD", "D")),
+            ),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS \"_geogit_{name}_{table_name}\"
+                 AFTER {event} ON \"{table_name}\" {condition}
+                 BEGIN {body} END"
+            ))?;
+        }
         Ok(())
     }
 
     /// Trigger body that copies every OLD column into the old-values table.
     ///
-    /// `pk_source` is NEW or OLD: the row the tracking entry is keyed by.
     /// OR IGNORE keeps the first value seen, so repeated edits still report
     /// the state the working copy was checked out with.
     fn save_old_row(
@@ -112,20 +116,21 @@ impl ChangeTracker {
         conn: &Connection,
         table_name: &str,
         pk_column: &str,
-        pk_source: &str,
     ) -> rusqlite::Result<String> {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table_name}\")"))?;
         let columns: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<_>>()?;
 
+        let table_literal = table_name.replace('\'', "''");
         Ok(columns
             .iter()
             .map(|col| {
                 format!(
                     "INSERT OR IGNORE INTO {old} (table_name, pk, column_name, \"value\")
-                     VALUES ('{table_name}', CAST({pk_source}.\"{pk_column}\" AS TEXT), '{col}', OLD.\"{col}\");",
+                     VALUES ('{table_literal}', CAST(OLD.\"{pk_column}\" AS TEXT), '{column_literal}', OLD.\"{col}\");",
                     old = self.old_values_table,
+                    column_literal = col.replace('\'', "''"),
                 )
             })
             .collect::<Vec<_>>()

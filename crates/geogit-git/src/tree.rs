@@ -30,6 +30,12 @@ impl<'a> TreeBuilder<'a> {
         let feature_dir = base.join("feature");
         let legend_dir = meta_dir.join("legend");
 
+        for replaced in [&feature_dir, &legend_dir, &meta_dir.join("crs")] {
+            if replaced.exists() {
+                std::fs::remove_dir_all(replaced)
+                    .with_context(|| format!("remove {}", replaced.display()))?;
+            }
+        }
         std::fs::create_dir_all(&legend_dir).context("create legend dir")?;
         std::fs::create_dir_all(&feature_dir).context("create feature dir")?;
 

@@ -68,6 +68,10 @@ impl GeoPackageWorkingCopy {
                 CONSTRAINT pk_geom PRIMARY KEY (table_name, column_name),
                 CONSTRAINT fk_gc_tn FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name)
             );
+            CREATE TABLE IF NOT EXISTS _geogit_base (
+                table_name TEXT NOT NULL PRIMARY KEY,
+                git_tree TEXT
+            );
             ",
         )
         .context("failed to initialize GeoPackage tables")?;
@@ -113,6 +117,24 @@ impl GeoPackageWorkingCopy {
             .clear_feature(&self.conn, &table_name, pk)
             .context("failed to clear feature tracking")?;
         Ok(())
+    }
+
+    pub fn set_base_tree(&self, dataset_path: &str, git_tree: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO _geogit_base (table_name, git_tree) VALUES (?1, ?2)",
+            rusqlite::params![table_name(dataset_path), git_tree],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_based_on(&self, dataset_path: &str, git_tree: Option<&str>) -> Result<bool> {
+        // working copies written before geogit recorded a tree have no row
+        let other_trees: i64 = self.conn.query_row(
+            "SELECT count(*) FROM _geogit_base WHERE table_name = ?1 AND git_tree IS NOT ?2",
+            rusqlite::params![table_name(dataset_path), git_tree],
+            |row| row.get(0),
+        )?;
+        Ok(other_trees == 0)
     }
 
     pub fn reserve_keys_up_to(&self, dataset_path: &str, key: i64) -> Result<()> {

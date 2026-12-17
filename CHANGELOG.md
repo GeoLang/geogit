@@ -24,6 +24,31 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: The working copy records the git tree each dataset was built
+  from. `ggt commit` refuses edits to a dataset that plain git changed since,
+  and `ggt status` lists it as out of date. Such a commit used to undo the
+  change.
+- 2026-12-17: Importing over an existing dataset needs `--replace`, which drops
+  the features the new file lacks and keeps column ids. It used to leave them
+  with every value NULL. `--name` is refused for a source with several tables,
+  which all went into one dataset.
+- 2026-12-17: Changing a primary key in the working copy moves the feature. The
+  old one used to stay.
+- 2026-12-17: `ggt diff` fails on a ref that does not exist, where it printed
+  "No differences", and takes `a..b` and `a...b`. A single ref is refused.
+- 2026-12-17: Exporting into an existing GeoPackage replaces the layer, so
+  deleted features are gone from it.
+- 2026-12-17: Shapefile polygons with several parts are imported as a
+  MultiPolygon. The other parts used to become holes. A missing `.prj` and
+  dropped Z values print a warning.
+- 2026-12-17: Layers with a dash or a quote in their name, or with a text
+  primary key, can be imported. DATE and DATETIME columns keep their type, and
+  PostGIS `uuid`, `jsonb` and enum columns are imported as text where they were
+  NULL. A table with no primary key, or one of several columns, is refused.
+- 2026-12-17: GeoJSON export refuses a dataset that is not in EPSG:4326. It
+  wrote projected coordinates as degrees.
+- 2026-12-17: Renaming or dropping a column in the working copy no longer sets
+  it to NULL in edited features.
 - 2026-12-17: `ggt switch`, `merge`, `pull`, `checkout` and
   `create-workingcopy` refuse when the working copy has uncommitted edits. They
   used to delete them. `ggt switch -c` keeps the edits, `ggt restore` rebuilds

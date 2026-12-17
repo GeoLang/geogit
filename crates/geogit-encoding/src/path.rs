@@ -43,6 +43,22 @@ impl Default for PathStructure {
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 impl PathStructure {
+    pub fn for_schema(schema: &crate::schema::Schema) -> Self {
+        let has_integer_key = schema
+            .primary_key_columns()
+            .iter()
+            .all(|key| key.data_type == crate::schema::DataType::Integer);
+        let scheme = if has_integer_key {
+            PathScheme::Int
+        } else {
+            PathScheme::MsgpackHash
+        };
+        Self {
+            scheme,
+            ..Self::default()
+        }
+    }
+
     /// Generate the full path for a feature given its primary key values.
     ///
     /// Returns e.g. "A/A/A/B/kU0=" for PK `[77]` with default int scheme.

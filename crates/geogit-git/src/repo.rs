@@ -82,6 +82,16 @@ impl Repository {
         }
     }
 
+    pub fn head_tree(&self, path: &str) -> Result<Option<String>> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", &format!("HEAD:{path}")])
+            .current_dir(&self.workdir)
+            .output()
+            .context("failed to run git rev-parse")?;
+        let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(output.status.success().then_some(tree))
+    }
+
     /// List all branches.
     pub fn branches(&self) -> Result<Vec<BranchInfo>> {
         let output = Command::new("git")
@@ -321,13 +331,19 @@ impl Repository {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
-    /// Get diff between two tree-ish references (file-level).
-    pub fn diff_tree(&self, base: &str, target: &str) -> Result<Vec<DiffEntry>> {
+    /// Files that differ between two refs, or across one `a..b` or `a...b` range.
+    pub fn diff_tree(&self, revisions: &[&str]) -> Result<Vec<DiffEntry>> {
         let output = Command::new("git")
-            .args(["diff", "--name-status", "--no-renames", base, target, "--"])
+            .args(["diff", "--name-status", "--no-renames"])
+            .args(revisions)
+            .arg("--")
             .current_dir(&self.workdir)
             .output()
             .context("failed to run git diff")?;
+
+        if !output.status.success() {
+            bail!("diff failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut entries = Vec::new();

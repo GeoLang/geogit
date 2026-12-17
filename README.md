@@ -183,10 +183,10 @@ myproject/
 |---------|-------------|
 | `ggt init [dir] [--import SRC] [--spatial-filter BBOX]` | Create a repository, optionally importing `SRC`. A relative `SRC` path resolves against `dir`, not the current directory |
 | `ggt clone <url> [dest] [--spatial-filter BBOX]` | Clone a remote repository |
-| `ggt import <SRC> [--name NAME]` | Import `GPKG:file.gpkg`, `SHP:file.shp` or a `postgresql://` connection string. A bare `.gpkg` or `.shp` path also works |
+| `ggt import <SRC> [--name NAME] [--replace]` | Import `GPKG:file.gpkg`, `SHP:file.shp` or a `postgresql://` connection string. A bare `.gpkg` or `.shp` path also works. `--replace` imports over an existing dataset |
 | `ggt status` | Show working copy changes |
 | `ggt diff [--stat] [-- DATASETS]` | Feature-level diff of the working copy |
-| `ggt diff <base> <target> [--stat] [-- DATASETS]` | Changed blob paths between two commits |
+| `ggt diff <base> <target> [--stat] [-- DATASETS]` | Changed blob paths between two commits, also as `<base>..<target>` |
 | `ggt commit -m "msg" [datasets]` | Commit working copy changes, optionally only the named datasets or `dataset:pk` features |
 | `ggt log [--oneline] [-n N]` | Show commit history |
 | `ggt show [commit]` | Show a commit |

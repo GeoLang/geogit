@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+use geo::{Area, Contains, Coord, LineString, Point, Polygon};
 use geogit_core::dataset::DatasetMeta;
 use geogit_encoding::feature::StoredFeature;
 use geogit_encoding::legend::Legend;
@@ -60,6 +61,9 @@ enum Command {
         /// Dataset name for raster/point-cloud tiles
         #[arg(long)]
         dataset: Option<String>,
+        /// Replace a dataset that already exists
+        #[arg(long)]
+        replace: bool,
     },
     /// Show repository status
     Status,
@@ -85,10 +89,9 @@ enum Command {
     },
     /// Show differences between versions
     Diff {
-        /// Commit spec: HEAD, commit, commit...commit, or commit..commit
-        #[arg(default_value = "HEAD")]
-        base: String,
-        /// Target (omit for working copy diff)
+        /// A commit, or a range: commit..commit or commit...commit. Omit for the working copy diff
+        base: Option<String>,
+        /// Second commit
         target: Option<String>,
         #[arg(long)]
         stat: bool,
@@ -388,7 +391,8 @@ fn main() -> Result<()> {
             source,
             name,
             dataset,
-        } => cmd_import(&source, name.as_deref().or(dataset.as_deref())),
+            replace,
+        } => cmd_import(&source, name.as_deref().or(dataset.as_deref()), replace),
         Command::Status => cmd_status(),
         Command::Commit { message, filters } => cmd_commit(&message, &filters),
         Command::Log { oneline, max_count } => cmd_log(oneline, max_count),
@@ -398,7 +402,7 @@ fn main() -> Result<()> {
             target,
             stat,
             filters,
-        } => cmd_diff(&base, target.as_deref(), stat, &filters),
+        } => cmd_diff(base.as_deref(), target.as_deref(), stat, &filters),
         Command::Branch { name, delete } => cmd_branch(name.as_deref(), delete),
         Command::Switch { branch, create } => cmd_switch(&branch, create),
         Command::Merge {
@@ -845,6 +849,10 @@ fn working_copy_datasets(root: &Path, wc: &GeoPackageWorkingCopy) -> Result<Vec<
         .collect())
 }
 
+fn dataset_tree_at_head(root: &Path, ds: &str) -> Result<Option<String>> {
+    Repository::open(root)?.head_tree(&format!("{ds}/.table-dataset"))
+}
+
 fn datasets_with_edits(root: &Path, wc_gpkg: &Path) -> Result<Vec<String>> {
     if !wc_gpkg.exists() {
         return Ok(Vec::new());
@@ -902,6 +910,7 @@ fn write_dataset_to_working_copy(
     if let Some(largest_key) = largest_key {
         wc.reserve_keys_up_to(ds, largest_key)?;
     }
+    wc.set_base_tree(ds, dataset_tree_at_head(root, ds)?.as_deref())?;
     Ok(features.len())
 }
 
@@ -993,9 +1002,10 @@ fn tracked_pk_text(pk: &[ColumnValue]) -> String {
     }
 }
 
-fn sync_wc_to_tree(root: &Path, wc_gpkg: &Path, filters: &[String]) -> Result<()> {
-    let wc = GeoPackageWorkingCopy::open(wc_gpkg)?;
-    let datasets = working_copy_datasets(root, &wc)?;
+const LEGEND_DIR: &str = ".table-dataset/meta/legend";
+
+fn sync_wc_to_tree(root: &Path, wc: &GeoPackageWorkingCopy, filters: &[String]) -> Result<()> {
+    let datasets = working_copy_datasets(root, wc)?;
 
     for ds in &datasets {
         let selected_pks: Vec<Option<&str>> = filters
@@ -1014,6 +1024,11 @@ fn sync_wc_to_tree(root: &Path, wc_gpkg: &Path, filters: &[String]) -> Result<()
         });
         if changes.is_empty() {
             continue;
+        }
+        if !wc.is_based_on(ds, dataset_tree_at_head(root, ds)?.as_deref())? {
+            bail!(
+                "git changed {ds} after the working copy was built, so committing these edits would undo that change. Copy the working copy file to keep them, then run `ggt reset`."
+            );
         }
         let schema_path = root.join(ds).join(".table-dataset/meta/schema.json");
         if !schema_path.exists() {
@@ -1075,10 +1090,23 @@ fn sync_wc_to_tree(root: &Path, wc_gpkg: &Path, filters: &[String]) -> Result<()
                 | geogit_core::diff::FeatureDelta::Update { pk, new, .. } => {
                     let rel_path = ps.feature_path(pk);
                     let full_path = feature_dir.join(&rel_path);
+                    let mut values = new.clone();
+                    let lacks_a_column = schema.0.iter().any(|c| !new.contains_key(&c.name));
+                    if lacks_a_column && full_path.exists() {
+                        let file_name = full_path.file_name().unwrap().to_string_lossy();
+                        let stored = std::fs::read(&full_path)?;
+                        let legends = load_legends(&root.join(ds).join(LEGEND_DIR))?;
+                        let (_, stored) =
+                            decode_feature_file(&file_name, &stored, &legends, &schema)?
+                                .with_context(|| format!("{rel_path} in {ds} has no legend"))?;
+                        for (name, value) in stored {
+                            values.entry(name).or_insert(value);
+                        }
+                    }
                     if let Some(parent) = full_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&full_path, encode(new)?)?;
+                    std::fs::write(&full_path, encode(&values)?)?;
                 }
                 geogit_core::diff::FeatureDelta::Delete { pk, .. } => {
                     let rel_path = ps.feature_path(pk);
@@ -1150,6 +1178,10 @@ fn read_gpkg_schema(conn: &rusqlite::Connection, table_name: &str) -> Result<Sch
                 DataType::Blob
             } else if upper.contains("BOOL") {
                 DataType::Boolean
+            } else if upper == "DATE" {
+                DataType::Date
+            } else if upper == "DATETIME" || upper == "TIMESTAMP" {
+                DataType::Timestamp
             } else {
                 DataType::Text
             };
@@ -1208,7 +1240,7 @@ fn cmd_init(dir: &Path, import: Option<&str>, spatial_filter: Option<&str>) -> R
 
     if let Some(source) = import {
         std::env::set_current_dir(&dir)?;
-        cmd_import(source, None)?;
+        cmd_import(source, None, false)?;
     }
     Ok(())
 }
@@ -1240,9 +1272,9 @@ fn cmd_clone(url: &str, dest: Option<&Path>, spatial_filter: Option<&str>) -> Re
     Ok(())
 }
 
-fn cmd_import(source: &str, name: Option<&str>) -> Result<()> {
+fn cmd_import(source: &str, name: Option<&str>, replace: bool) -> Result<()> {
     if source.starts_with("postgresql://") || source.starts_with("postgres://") {
-        return import_postgis(source, name);
+        return import_postgis(source, name, replace);
     }
     let (format, path) = if let Some((f, p)) = source.split_once(':') {
         if f.len() == 1
@@ -1289,13 +1321,52 @@ fn cmd_import(source: &str, name: Option<&str>) -> Result<()> {
         (fmt, source)
     };
     match format.to_uppercase().as_str() {
-        "GPKG" => import_gpkg(Path::new(path), name),
-        "SHP" | "SHAPEFILE" => import_shapefile(Path::new(path), name),
+        "GPKG" => import_gpkg(Path::new(path), name, replace),
+        "SHP" | "SHAPEFILE" => import_shapefile(Path::new(path), name, replace),
         _ => bail!("unsupported format: {format}. Supported: GPKG, SHP, postgresql://"),
     }
 }
 
-fn import_gpkg(gpkg_path: &Path, dataset_name: Option<&str>) -> Result<()> {
+fn keep_column_ids_of_replaced_dataset(
+    root: &Path,
+    ds: &str,
+    schema: &mut Schema,
+    replace: bool,
+) -> Result<()> {
+    if !root.join(ds).join(".table-dataset").exists() {
+        return Ok(());
+    }
+    if !replace {
+        bail!("{ds} already exists. Pass --replace to replace it, or --name to import beside it.");
+    }
+    let mut edited = datasets_with_edits(root, &wc_path(root)?)?;
+    edited.retain(|edited| edited == ds);
+    refuse_to_discard_edits(&edited)?;
+
+    let replaced = load_dataset_meta(root, ds)?.schema;
+    for column in &mut schema.0 {
+        let same_column = replaced
+            .0
+            .iter()
+            .find(|old| old.name == column.name && old.data_type == column.data_type);
+        if let Some(old) = same_column {
+            column.id = old.id;
+        }
+    }
+    Ok(())
+}
+
+fn refuse_one_name_for_many_tables(dataset_name: Option<&str>, table_names: &[&str]) -> Result<()> {
+    if dataset_name.is_some() && table_names.len() > 1 {
+        bail!(
+            "--name needs a source with one table, this one has {}",
+            table_names.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn import_gpkg(gpkg_path: &Path, dataset_name: Option<&str>, replace: bool) -> Result<()> {
     use rusqlite::Connection;
     let gpkg_path = if gpkg_path.is_relative() {
         std::env::current_dir()?.join(gpkg_path)
@@ -1320,6 +1391,8 @@ fn import_gpkg(gpkg_path: &Path, dataset_name: Option<&str>) -> Result<()> {
     if tables.is_empty() {
         bail!("no feature/attribute tables found in GeoPackage");
     }
+    let table_names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
+    refuse_one_name_for_many_tables(dataset_name, &table_names)?;
 
     let repo_root = find_repo_root()?;
     let repo = Repository::open(&repo_root)?;
@@ -1334,7 +1407,11 @@ fn import_gpkg(gpkg_path: &Path, dataset_name: Option<&str>) -> Result<()> {
     for (table_name, identifier) in &tables {
         let ds_name = dataset_name.unwrap_or(table_name);
         bar.set_message(format!("Importing {ds_name}"));
-        let schema = read_gpkg_schema(&conn, table_name)?;
+        let mut schema = read_gpkg_schema(&conn, table_name)?;
+        if schema.primary_key_columns().len() != 1 {
+            bail!("table {table_name} needs a primary key of one column");
+        }
+        keep_column_ids_of_replaced_dataset(&repo_root, ds_name, &mut schema, replace)?;
         let meta = DatasetMeta {
             title: if identifier.is_empty() {
                 table_name.clone()
@@ -1343,7 +1420,7 @@ fn import_gpkg(gpkg_path: &Path, dataset_name: Option<&str>) -> Result<()> {
             },
             description: String::new(),
             schema: schema.clone(),
-            path_structure: PathStructure::default(),
+            path_structure: PathStructure::for_schema(&schema),
             crs_definitions: read_gpkg_crs_definitions(&conn, table_name),
         };
 
@@ -1431,16 +1508,58 @@ where
     }
 }
 
-fn polygon_wkt<I, P>(rings: I) -> String
-where
-    I: IntoIterator<Item = P>,
-    P: IntoIterator<Item = (f64, f64)>,
-{
-    let parts: Vec<String> = rings
-        .into_iter()
-        .map(|ring| format!("({})", fmt_xy_list(ring)))
+fn polygon_wkt<P>(
+    rings: &[shapefile::PolygonRing<P>],
+    coordinate: impl Fn(&P) -> Coord<f64>,
+) -> String {
+    let mut polygons: Vec<Polygon<f64>> = Vec::new();
+    let mut holes: Vec<LineString<f64>> = Vec::new();
+    for ring in rings {
+        let points: LineString<f64> = ring.points().iter().map(&coordinate).collect();
+        match ring {
+            shapefile::PolygonRing::Outer(_) => polygons.push(Polygon::new(points, vec![])),
+            shapefile::PolygonRing::Inner(_) => holes.push(points),
+        }
+    }
+    for hole in holes {
+        // holes may touch the exterior at a vertex, so an edge midpoint is tested
+        let edge = hole.lines().find(|edge| edge.start != edge.end);
+        let inside = edge.map(|edge| Point::from((edge.start + edge.end) / 2.0));
+        let smallest_around_hole = polygons
+            .iter_mut()
+            .filter(|polygon| {
+                let filled = Polygon::new(polygon.exterior().clone(), vec![]);
+                inside.is_some_and(|point| filled.contains(&point))
+            })
+            .min_by(|a, b| {
+                let area = |polygon: &Polygon<f64>| {
+                    Polygon::new(polygon.exterior().clone(), vec![]).unsigned_area()
+                };
+                area(a).total_cmp(&area(b))
+            });
+        match smallest_around_hole {
+            Some(polygon) => polygon.interiors_push(hole),
+            // shapefiles from some writers have counterclockwise exteriors
+            None => polygons.push(Polygon::new(hole, vec![])),
+        }
+    }
+
+    let ring_wkt =
+        |ring: &LineString<f64>| format!("({})", fmt_xy_list(ring.coords().map(|c| (c.x, c.y))));
+    let parts: Vec<String> = polygons
+        .iter()
+        .map(|polygon| {
+            let rings: Vec<String> = std::iter::once(polygon.exterior())
+                .chain(polygon.interiors())
+                .map(ring_wkt)
+                .collect();
+            format!("({})", rings.join(","))
+        })
         .collect();
-    format!("POLYGON({})", parts.join(","))
+    match &parts[..] {
+        [part] => format!("POLYGON{part}"),
+        _ => format!("MULTIPOLYGON({})", parts.join(",")),
+    }
 }
 
 fn shape_to_wkt(shape: &shapefile::Shape) -> Option<String> {
@@ -1464,21 +1583,9 @@ fn shape_to_wkt(shape: &shapefile::Shape) -> Option<String> {
                 .iter()
                 .map(|part| part.iter().map(|pt| (pt.x, pt.y))),
         ),
-        shapefile::Shape::Polygon(p) => polygon_wkt(
-            p.rings()
-                .iter()
-                .map(|ring| ring.points().iter().map(|pt| (pt.x, pt.y))),
-        ),
-        shapefile::Shape::PolygonM(p) => polygon_wkt(
-            p.rings()
-                .iter()
-                .map(|ring| ring.points().iter().map(|pt| (pt.x, pt.y))),
-        ),
-        shapefile::Shape::PolygonZ(p) => polygon_wkt(
-            p.rings()
-                .iter()
-                .map(|ring| ring.points().iter().map(|pt| (pt.x, pt.y))),
-        ),
+        shapefile::Shape::Polygon(p) => polygon_wkt(p.rings(), |pt| Coord { x: pt.x, y: pt.y }),
+        shapefile::Shape::PolygonM(p) => polygon_wkt(p.rings(), |pt| Coord { x: pt.x, y: pt.y }),
+        shapefile::Shape::PolygonZ(p) => polygon_wkt(p.rings(), |pt| Coord { x: pt.x, y: pt.y }),
         shapefile::Shape::Multipoint(p) => {
             format!(
                 "MULTIPOINT({})",
@@ -1501,7 +1608,7 @@ fn shape_to_wkt(shape: &shapefile::Shape) -> Option<String> {
     })
 }
 
-fn import_shapefile(shp_path: &Path, dataset_name: Option<&str>) -> Result<()> {
+fn import_shapefile(shp_path: &Path, dataset_name: Option<&str>, replace: bool) -> Result<()> {
     let shp_path = if shp_path.is_relative() {
         std::env::current_dir()?.join(shp_path)
     } else {
@@ -1531,11 +1638,23 @@ fn import_shapefile(shp_path: &Path, dataset_name: Option<&str>) -> Result<()> {
         .as_deref()
         .and_then(geogit_encoding::crs::crs_identifier)
         .unwrap_or_else(|| "EPSG:4326".to_string());
+    if projection.is_none() {
+        eprintln!("Warning: {ds_name} has no .prj file, so its CRS is recorded as EPSG:4326");
+    }
     let mut crs_definitions = BTreeMap::new();
     if let Some(definition) = projection {
         crs_definitions.insert(geometry_crs.clone(), definition);
     }
 
+    if matches!(
+        reader.header().shape_type,
+        shapefile::ShapeType::PointZ
+            | shapefile::ShapeType::PolylineZ
+            | shapefile::ShapeType::PolygonZ
+            | shapefile::ShapeType::MultipointZ
+    ) {
+        eprintln!("Warning: the Z values of {ds_name} are not imported");
+    }
     let geometry_type = match reader.header().shape_type {
         shapefile::ShapeType::Point
         | shapefile::ShapeType::PointM
@@ -1607,7 +1726,10 @@ fn import_shapefile(shp_path: &Path, dataset_name: Option<&str>) -> Result<()> {
         });
     }
 
-    let schema = Schema(columns);
+    let repo_root = find_repo_root()?;
+    let repo = Repository::open(&repo_root)?;
+    let mut schema = Schema(columns);
+    keep_column_ids_of_replaced_dataset(&repo_root, ds_name, &mut schema, replace)?;
     let meta = DatasetMeta {
         title: ds_name.to_string(),
         description: String::new(),
@@ -1624,9 +1746,6 @@ fn import_shapefile(shp_path: &Path, dataset_name: Option<&str>) -> Result<()> {
         .collect();
     let legend = Legend::new(non_pk_ids);
     let legend_hash = legend.hash();
-
-    let repo_root = find_repo_root()?;
-    let repo = Repository::open(&repo_root)?;
 
     let mut features = Vec::new();
     let mut wc_features = Vec::new();
@@ -1816,7 +1935,7 @@ fn read_typed_column(data_type: DataType, row: &impl TypedRow, name: &str) -> Co
     }
 }
 
-fn import_postgis(conn_str: &str, dataset_name: Option<&str>) -> Result<()> {
+fn import_postgis(conn_str: &str, dataset_name: Option<&str>, replace: bool) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let (client, connection) = tokio_postgres::connect(conn_str, tokio_postgres::NoTls)
@@ -1841,6 +1960,8 @@ fn import_postgis(conn_str: &str, dataset_name: Option<&str>) -> Result<()> {
         if tables.is_empty() {
             bail!("no geometry tables found in the database");
         }
+        let table_names: Vec<&str> = tables.iter().map(|table| table.get(0)).collect();
+        refuse_one_name_for_many_tables(dataset_name, &table_names)?;
 
         let repo_root = find_repo_root()?;
         let repo = Repository::open(&repo_root)?;
@@ -1895,7 +2016,7 @@ fn import_postgis(conn_str: &str, dataset_name: Option<&str>) -> Result<()> {
                     (dt, None, None, None)
                 };
 
-                let is_pk = !has_pk && col_name == "id" || col_name == "gid" || col_name == "fid";
+                let is_pk = !has_pk && matches!(col_name, "id" | "gid" | "fid");
                 if is_pk {
                     has_pk = true;
                 }
@@ -1935,7 +2056,8 @@ fn import_postgis(conn_str: &str, dataset_name: Option<&str>) -> Result<()> {
                 );
             }
 
-            let schema = Schema(columns);
+            let mut schema = Schema(columns);
+            keep_column_ids_of_replaced_dataset(&repo_root, ds_name, &mut schema, replace)?;
             let mut crs_definitions = BTreeMap::new();
             let srtext = client
                 .query_opt(
@@ -1955,7 +2077,7 @@ fn import_postgis(conn_str: &str, dataset_name: Option<&str>) -> Result<()> {
                 title: ds_name.to_string(),
                 description: String::new(),
                 schema: schema.clone(),
-                path_structure: PathStructure::default(),
+                path_structure: PathStructure::for_schema(&schema),
                 crs_definitions,
             };
 
@@ -1976,7 +2098,12 @@ fn import_postgis(conn_str: &str, dataset_name: Option<&str>) -> Result<()> {
                     DataType::Geometry => {
                         format!("ST_AsText(\"{}\") AS \"{}\"", c.name, c.name)
                     }
-                    DataType::Date | DataType::Time | DataType::Timestamp | DataType::Interval => {
+                    // postgres uuid, jsonb and enum columns are imported as text
+                    DataType::Text
+                    | DataType::Date
+                    | DataType::Time
+                    | DataType::Timestamp
+                    | DataType::Interval => {
                         format!("\"{}\"::text AS \"{}\"", c.name, c.name)
                     }
                     DataType::Numeric => {
@@ -2068,6 +2195,9 @@ fn cmd_status() -> Result<()> {
         let datasets = working_copy_datasets(&root, &wc)?;
         let mut total = 0;
         for ds in &datasets {
+            if !wc.is_based_on(ds, dataset_tree_at_head(&root, ds)?.as_deref())? {
+                println!("  {ds}/ is out of date, rebuild it with `ggt checkout {ds}`");
+            }
             let changes = wc.status(ds)?;
             if !changes.is_empty() {
                 let i = changes.iter().filter(|d| d.is_insert()).count();
@@ -2104,11 +2234,23 @@ fn cmd_commit(message: &str, filters: &[String]) -> Result<()> {
         );
     }
     let wc_gpkg = wc_path(&root)?;
-    if wc_gpkg.exists() {
-        sync_wc_to_tree(&root, &wc_gpkg, filters)?;
+    if !wc_gpkg.exists() {
+        println!("{}", repo.commit(message)?);
+        return Ok(());
     }
-    let result = repo.commit(message)?;
-    println!("{result}");
+
+    let wc = GeoPackageWorkingCopy::open(&wc_gpkg)?;
+    let mut current_datasets = Vec::new();
+    for ds in working_copy_datasets(&root, &wc)? {
+        if wc.is_based_on(&ds, dataset_tree_at_head(&root, &ds)?.as_deref())? {
+            current_datasets.push(ds);
+        }
+    }
+    sync_wc_to_tree(&root, &wc, filters)?;
+    println!("{}", repo.commit(message)?);
+    for ds in current_datasets {
+        wc.set_base_tree(&ds, dataset_tree_at_head(&root, &ds)?.as_deref())?;
+    }
     Ok(())
 }
 
@@ -2159,11 +2301,22 @@ fn matches_diff_filters(filters: &[String], path: &str) -> bool {
             .any(|filter| filter_selects_dataset(filter, path))
 }
 
-fn cmd_diff(base: &str, target: Option<&str>, stat: bool, filters: &[String]) -> Result<()> {
+fn cmd_diff(
+    base: Option<&str>,
+    target: Option<&str>,
+    stat: bool,
+    filters: &[String],
+) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
-    if let Some(target) = target {
-        let mut entries = repo.diff_tree(base, target)?;
+    let revisions: Vec<&str> = match (base, target) {
+        (None | Some("HEAD"), None) => vec![],
+        (Some(range), None) if range.contains("..") => vec![range],
+        (Some(base), None) => bail!("compare {base} with a second commit, or use {base}..HEAD"),
+        (base, Some(target)) => vec![base.unwrap_or("HEAD"), target],
+    };
+    if !revisions.is_empty() {
+        let mut entries = repo.diff_tree(&revisions)?;
         entries.retain(|entry| matches_diff_filters(filters, &entry.path));
         if entries.is_empty() {
             println!("No differences.");
@@ -2760,7 +2913,7 @@ fn export_gpkg(
     features: &[FeatureRow],
 ) -> Result<()> {
     let mut wc = GeoPackageWorkingCopy::open(path)?;
-    wc.checkout(dataset, meta, features)?;
+    wc.reset(dataset, meta, features)?;
     Ok(())
 }
 
@@ -2790,12 +2943,20 @@ fn format_csv_cell(value: &ColumnValue) -> String {
     }
 }
 
+// esri .prj files have no authority, so their CRS is stored under its name
+const WGS84_IDENTIFIERS: [&str; 4] = ["EPSG:4326", "OGC:CRS84", "WGS 84", "GCS_WGS_1984"];
+
 fn export_geojson(path: &Path, meta: &DatasetMeta, features: &[FeatureRow]) -> Result<()> {
     let geom_col = meta
         .schema
         .0
         .iter()
         .find(|c| c.data_type == DataType::Geometry);
+    if let Some(crs) = geom_col.and_then(|column| column.geometry_crs.as_deref())
+        && !WGS84_IDENTIFIERS.contains(&crs)
+    {
+        bail!("the dataset is in {crs} and GeoJSON coordinates are EPSG:4326. Export it as GPKG.");
+    }
 
     let mut geojson_features = Vec::new();
     for (_pk, values) in features {
