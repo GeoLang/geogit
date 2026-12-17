@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -10,9 +10,9 @@ use geogit_encoding::legend::Legend;
 use geogit_encoding::path::PathStructure;
 use geogit_encoding::schema::{Column, DataType, Schema};
 use geogit_encoding::value::ColumnValue;
-use geogit_git::Repository;
 use geogit_git::tree::TreeBuilder;
-use geogit_wc::gpkg::{GeoPackageWorkingCopy, read_sqlite_value};
+use geogit_git::{ConflictVersion, Repository};
+use geogit_wc::gpkg::{GeoPackageWorkingCopy, read_sqlite_value, table_name};
 use geogit_wc::traits::WorkingCopy;
 
 /// A feature row: primary key values + column name-value map.
@@ -110,7 +110,8 @@ enum Command {
     },
     /// Merge a branch into the current branch
     Merge {
-        branch: String,
+        #[arg(required_unless_present_any = ["abort", "cont"])]
+        branch: Option<String>,
         #[arg(long)]
         abort: bool,
         /// Continue merge after resolving conflicts
@@ -404,7 +405,7 @@ fn main() -> Result<()> {
             branch,
             abort,
             cont,
-        } => cmd_merge(&branch, abort, cont),
+        } => cmd_merge(branch.as_deref(), abort, cont),
         Command::Push { remote, branch } => cmd_push(&remote, branch.as_deref()),
         Command::Pull { remote, branch } => cmd_pull(&remote, branch.as_deref()),
         Command::Remote { subcommand } => match subcommand {
@@ -502,12 +503,24 @@ fn find_repo_root() -> Result<PathBuf> {
     }
 }
 
-fn workingcopy_config_path(root: &Path) -> PathBuf {
-    root.join(".geogit").join("workingcopy.json")
+fn local_config_path(root: &Path, file_name: &str) -> Result<PathBuf> {
+    // git never tracks or clones files under its own directory
+    let git_dir = Repository::open(root)?.git_dir()?;
+    Ok(git_dir.join("geogit").join(file_name))
 }
 
+fn write_local_config(root: &Path, file_name: &str, config: &serde_json::Value) -> Result<()> {
+    let path = local_config_path(root, file_name)?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, config.to_string())
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
+const WORKING_COPY_CONFIG: &str = "workingcopy.json";
+const SPATIAL_FILTER_CONFIG: &str = "spatial-filter.json";
+
 fn wc_path(root: &Path) -> Result<PathBuf> {
-    let config_path = workingcopy_config_path(root);
+    let config_path = local_config_path(root, WORKING_COPY_CONFIG)?;
     if !config_path.exists() {
         return Ok(root.join(format!(
             "{}.gpkg",
@@ -819,6 +832,79 @@ fn walk_feature_files(
     Ok(())
 }
 
+fn working_copy_datasets(root: &Path, wc: &GeoPackageWorkingCopy) -> Result<Vec<String>> {
+    let mut datasets = Vec::new();
+    find_datasets(root, "", &mut datasets);
+    let tables = wc.list_tables()?;
+    Ok(tables
+        .into_iter()
+        .map(|table| {
+            let dataset = datasets.iter().find(|path| table_name(path) == table);
+            dataset.cloned().unwrap_or(table)
+        })
+        .collect())
+}
+
+fn datasets_with_edits(root: &Path, wc_gpkg: &Path) -> Result<Vec<String>> {
+    if !wc_gpkg.exists() {
+        return Ok(Vec::new());
+    }
+    let wc = GeoPackageWorkingCopy::open(wc_gpkg)?;
+    let mut edited = Vec::new();
+    for ds in working_copy_datasets(root, &wc)? {
+        if !wc.status(&ds)?.is_empty() {
+            edited.push(ds);
+        }
+    }
+    Ok(edited)
+}
+
+fn refuse_to_discard_edits(edited: &[String]) -> Result<()> {
+    if edited.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "uncommitted edits in {}. Commit them with `ggt commit`, or discard them with `ggt reset`.",
+        edited.join(", ")
+    );
+}
+
+fn write_dataset_to_working_copy(
+    root: &Path,
+    wc: &mut GeoPackageWorkingCopy,
+    ds: &str,
+    meta: &DatasetMeta,
+    mut features: Vec<FeatureRow>,
+) -> Result<usize> {
+    let mut datasets = Vec::new();
+    find_datasets(root, "", &mut datasets);
+    if let Some(other) = datasets
+        .iter()
+        .find(|other| *other != ds && table_name(other) == table_name(ds))
+    {
+        bail!(
+            "{ds} and {other} both need the working copy table {}",
+            table_name(ds)
+        );
+    }
+
+    let largest_key = features
+        .iter()
+        .filter_map(|(pk, _)| match pk[..] {
+            [ColumnValue::Integer(key)] => Some(key),
+            _ => None,
+        })
+        .max();
+    if let Some(bbox) = load_spatial_filter(root)? {
+        features.retain(|(_pk, values)| feature_in_bbox(values, &meta.schema, &bbox));
+    }
+    wc.reset(ds, meta, &features)?;
+    if let Some(largest_key) = largest_key {
+        wc.reserve_keys_up_to(ds, largest_key)?;
+    }
+    Ok(features.len())
+}
+
 fn refresh_working_copy(root: &Path, wc_gpkg: &Path) -> Result<()> {
     let _ = std::fs::remove_file(wc_gpkg);
     let mut datasets = Vec::new();
@@ -830,38 +916,30 @@ fn refresh_working_copy(root: &Path, wc_gpkg: &Path) -> Result<()> {
     for ds in &datasets {
         let meta = load_dataset_meta(root, ds)?;
         let feature_dir = root.join(ds).join(".table-dataset/feature");
-        let mut features = load_features_from_tree(&feature_dir, &meta)?;
-        retain_features_in_spatial_filter(root, &meta.schema, &mut features);
-        wc.checkout(ds, &meta, &features)?;
+        let features = load_features_from_tree(&feature_dir, &meta)?;
+        write_dataset_to_working_copy(root, &mut wc, ds, &meta, features)?;
     }
     Ok(())
 }
 
-/// Load spatial filter bbox from .geogit/spatial-filter.json if present.
-/// Returns (minx, miny, maxx, maxy).
-fn load_spatial_filter(root: &Path) -> Option<(f64, f64, f64, f64)> {
-    let filter_path = root.join(".geogit/spatial-filter.json");
+fn load_spatial_filter(root: &Path) -> Result<Option<(f64, f64, f64, f64)>> {
+    let filter_path = local_config_path(root, SPATIAL_FILTER_CONFIG)?;
     if !filter_path.exists() {
-        return None;
+        return Ok(None);
     }
-    let content = std::fs::read_to_string(&filter_path).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let bbox_str = parsed.get("bbox")?.as_str()?;
-    let parts: Vec<f64> = bbox_str
+    let content = std::fs::read_to_string(&filter_path)
+        .with_context(|| format!("failed to read {}", filter_path.display()))?;
+    let parsed: serde_json::Value = serde_json::from_str(&content)
+        .with_context(|| format!("failed to parse {}", filter_path.display()))?;
+    let bbox = parsed["bbox"].as_str().unwrap_or_default();
+    let parts: Vec<f64> = bbox
         .split(',')
-        .filter_map(|s| s.trim().parse().ok())
+        .filter_map(|part| part.trim().parse().ok())
         .collect();
-    if parts.len() == 4 {
-        Some((parts[0], parts[1], parts[2], parts[3]))
-    } else {
-        None
-    }
-}
-
-fn retain_features_in_spatial_filter(root: &Path, schema: &Schema, features: &mut Vec<FeatureRow>) {
-    if let Some(bbox) = load_spatial_filter(root) {
-        features.retain(|(_pk, values)| feature_in_bbox(values, schema, &bbox));
-    }
+    let [min_x, min_y, max_x, max_y] = parts[..] else {
+        bail!("{} needs a bbox of four numbers", filter_path.display());
+    };
+    Ok(Some((min_x, min_y, max_x, max_y)))
 }
 
 // null, empty and unreadable geometries stay in
@@ -917,7 +995,7 @@ fn tracked_pk_text(pk: &[ColumnValue]) -> String {
 
 fn sync_wc_to_tree(root: &Path, wc_gpkg: &Path, filters: &[String]) -> Result<()> {
     let wc = GeoPackageWorkingCopy::open(wc_gpkg)?;
-    let datasets = wc.list_datasets()?;
+    let datasets = working_copy_datasets(root, &wc)?;
 
     for ds in &datasets {
         let selected_pks: Vec<Option<&str>> = filters
@@ -939,7 +1017,7 @@ fn sync_wc_to_tree(root: &Path, wc_gpkg: &Path, filters: &[String]) -> Result<()
         }
         let schema_path = root.join(ds).join(".table-dataset/meta/schema.json");
         if !schema_path.exists() {
-            continue;
+            bail!("the working copy has edits to {ds}, which is not a dataset in this repository");
         }
         let schema_json = std::fs::read_to_string(&schema_path)?;
         let schema: Schema = serde_json::from_str(&schema_json)?;
@@ -960,22 +1038,47 @@ fn sync_wc_to_tree(root: &Path, wc_gpkg: &Path, filters: &[String]) -> Result<()
             PathStructure::default()
         };
         let feature_dir = root.join(ds).join(".table-dataset/feature");
+        let encode = |values: &HashMap<String, ColumnValue>| -> Result<Vec<u8>> {
+            let stored = StoredFeature {
+                legend_hash: legend_hash.clone(),
+                values: stored_values(&schema, values)?,
+            };
+            Ok(stored.to_msgpack())
+        };
+
+        let mut deleted_paths = HashSet::new();
+        for delta in &changes {
+            let rel_path = ps.feature_path(delta.pk());
+            let full_path = feature_dir.join(&rel_path);
+            match delta {
+                geogit_core::diff::FeatureDelta::Insert { pk, new } => {
+                    let replaces_feature = !deleted_paths.contains(&rel_path)
+                        && full_path.exists()
+                        && std::fs::read(&full_path)? != encode(new)?;
+                    if replaces_feature {
+                        bail!(
+                            "{ds} already has a feature {}, give the new one another key",
+                            format_pk(pk)
+                        );
+                    }
+                }
+                geogit_core::diff::FeatureDelta::Delete { .. } => {
+                    deleted_paths.insert(rel_path);
+                }
+                geogit_core::diff::FeatureDelta::Update { .. } => {}
+            }
+        }
 
         for delta in &changes {
             match delta {
                 geogit_core::diff::FeatureDelta::Insert { pk, new }
                 | geogit_core::diff::FeatureDelta::Update { pk, new, .. } => {
-                    let stored_vals = stored_values(&schema, new)?;
-                    let stored = StoredFeature {
-                        legend_hash: legend_hash.clone(),
-                        values: stored_vals,
-                    };
                     let rel_path = ps.feature_path(pk);
                     let full_path = feature_dir.join(&rel_path);
                     if let Some(parent) = full_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&full_path, stored.to_msgpack())?;
+                    std::fs::write(&full_path, encode(new)?)?;
                 }
                 geogit_core::diff::FeatureDelta::Delete { pk, .. } => {
                     let rel_path = ps.feature_path(pk);
@@ -1095,11 +1198,10 @@ fn cmd_init(dir: &Path, import: Option<&str>, spatial_filter: Option<&str>) -> R
     println!("Initialized empty GeoGit repository in {}", dir.display());
 
     if let Some(filter) = spatial_filter {
-        let filter_path = dir.join(".geogit");
-        std::fs::create_dir_all(&filter_path)?;
-        std::fs::write(
-            filter_path.join("spatial-filter.json"),
-            format!("{{\"bbox\":\"{filter}\"}}"),
+        write_local_config(
+            &dir,
+            SPATIAL_FILTER_CONFIG,
+            &serde_json::json!({ "bbox": filter }),
         )?;
         println!("Spatial filter set: {filter}");
     }
@@ -1127,11 +1229,10 @@ fn cmd_clone(url: &str, dest: Option<&Path>, spatial_filter: Option<&str>) -> Re
     let _repo = Repository::clone_repo(url, &dest)?;
 
     if let Some(filter) = spatial_filter {
-        let filter_path = dest.join(".geogit");
-        std::fs::create_dir_all(&filter_path)?;
-        std::fs::write(
-            filter_path.join("spatial-filter.json"),
-            format!("{{\"bbox\":\"{filter}\"}}"),
+        write_local_config(
+            &dest,
+            SPATIAL_FILTER_CONFIG,
+            &serde_json::json!({ "bbox": filter }),
         )?;
         println!("Spatial filter set: {filter}");
     }
@@ -1294,8 +1395,7 @@ fn import_gpkg(gpkg_path: &Path, dataset_name: Option<&str>) -> Result<()> {
         builder.import_dataset(ds_name, &meta, &features)?;
         let wc_gpkg_path = wc_path(&repo_root)?;
         let mut wc = GeoPackageWorkingCopy::open(&wc_gpkg_path)?;
-        retain_features_in_spatial_filter(&repo_root, &meta.schema, &mut wc_features);
-        wc.checkout(ds_name, &meta, &wc_features)?;
+        write_dataset_to_working_copy(&repo_root, &mut wc, ds_name, &meta, wc_features)?;
         bar.set_position(features.len() as u64);
         bar.finish_and_clear();
         println!("Imported {ds_name} ({} features)", features.len());
@@ -1572,8 +1672,7 @@ fn import_shapefile(shp_path: &Path, dataset_name: Option<&str>) -> Result<()> {
 
     let wc_gpkg_path = wc_path(&repo_root)?;
     let mut wc = GeoPackageWorkingCopy::open(&wc_gpkg_path)?;
-    retain_features_in_spatial_filter(&repo_root, &meta.schema, &mut wc_features);
-    wc.checkout(ds_name, &meta, &wc_features)?;
+    write_dataset_to_working_copy(&repo_root, &mut wc, ds_name, &meta, wc_features)?;
 
     println!(
         "Imported {ds_name} ({} features from Shapefile)",
@@ -1941,8 +2040,7 @@ fn import_postgis(conn_str: &str, dataset_name: Option<&str>) -> Result<()> {
 
             let wc_gpkg_path = wc_path(&repo_root)?;
             let mut wc = GeoPackageWorkingCopy::open(&wc_gpkg_path)?;
-            retain_features_in_spatial_filter(&repo_root, &meta.schema, &mut wc_features);
-            wc.checkout(ds_name, &meta, &wc_features)?;
+            write_dataset_to_working_copy(&repo_root, &mut wc, ds_name, &meta, wc_features)?;
 
             println!(
                 "Imported {ds_name} ({} features from PostGIS)",
@@ -1961,13 +2059,13 @@ fn cmd_status() -> Result<()> {
         .current_branch()?
         .unwrap_or_else(|| "HEAD detached".into());
     println!("On branch {branch}");
-    if root.join(".git/MERGE_HEAD").exists() {
+    if repo.merge_in_progress()? {
         println!("  (merge in progress — resolve conflicts then `ggt merge --continue`)");
     }
     let wc_gpkg = wc_path(&root)?;
     if wc_gpkg.exists() {
         let wc = GeoPackageWorkingCopy::open(&wc_gpkg)?;
-        let datasets = wc.list_datasets()?;
+        let datasets = working_copy_datasets(&root, &wc)?;
         let mut total = 0;
         for ds in &datasets {
             let changes = wc.status(ds)?;
@@ -2000,6 +2098,11 @@ fn cmd_status() -> Result<()> {
 fn cmd_commit(message: &str, filters: &[String]) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
+    if repo.merge_in_progress()? {
+        bail!(
+            "a merge is in progress. Finish it with `ggt merge --continue`, or drop it with `ggt merge --abort`."
+        );
+    }
     let wc_gpkg = wc_path(&root)?;
     if wc_gpkg.exists() {
         sync_wc_to_tree(&root, &wc_gpkg, filters)?;
@@ -2071,7 +2174,7 @@ fn cmd_diff(base: &str, target: Option<&str>, stat: bool, filters: &[String]) ->
         let wc_gpkg = wc_path(&root)?;
         if wc_gpkg.exists() {
             let wc = GeoPackageWorkingCopy::open(&wc_gpkg)?;
-            let datasets = wc.list_datasets()?;
+            let datasets = working_copy_datasets(&root, &wc)?;
             let mut any = false;
             for ds in datasets
                 .iter()
@@ -2196,16 +2299,19 @@ fn cmd_branch(name: Option<&str>, delete: bool) -> Result<()> {
 fn cmd_switch(branch: &str, create: bool) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
+    let wc_gpkg = wc_path(&root)?;
+    if !create {
+        refuse_to_discard_edits(&datasets_with_edits(&root, &wc_gpkg)?)?;
+    }
     repo.switch_branch(branch, create)?;
     println!("Switched to branch '{branch}'");
-    let wc_gpkg = wc_path(&root)?;
-    if wc_gpkg.exists() {
+    if !create && wc_gpkg.exists() {
         refresh_working_copy(&root, &wc_gpkg)?;
     }
     Ok(())
 }
 
-fn cmd_merge(branch: &str, abort: bool, cont: bool) -> Result<()> {
+fn cmd_merge(branch: Option<&str>, abort: bool, cont: bool) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
     if abort {
@@ -2213,8 +2319,12 @@ fn cmd_merge(branch: &str, abort: bool, cont: bool) -> Result<()> {
         println!("Merge aborted.");
         return Ok(());
     }
+    let wc_gpkg = wc_path(&root)?;
+    let edited = datasets_with_edits(&root, &wc_gpkg)?;
     if cont {
-        // Continue merge: just commit if no conflicts remain
+        if !repo.merge_in_progress()? {
+            bail!("no merge in progress");
+        }
         let conflicts = repo.list_conflicts()?;
         if !conflicts.is_empty() {
             bail!(
@@ -2222,14 +2332,24 @@ fn cmd_merge(branch: &str, abort: bool, cont: bool) -> Result<()> {
                 conflicts.len()
             );
         }
+        if !edited.is_empty() {
+            bail!(
+                "{} changed in the working copy during the merge. Run `ggt merge --abort`, commit the edits, then merge again.",
+                edited.join(", ")
+            );
+        }
         let result = repo.commit("Merge commit")?;
         println!("{result}");
+        if wc_gpkg.exists() {
+            refresh_working_copy(&root, &wc_gpkg)?;
+        }
         return Ok(());
     }
+    refuse_to_discard_edits(&edited)?;
+    let branch = branch.context("specify a branch to merge")?;
     let result = repo.merge(branch)?;
     if result.success {
         println!("{}", result.message.trim());
-        let wc_gpkg = wc_path(&root)?;
         if wc_gpkg.exists() {
             refresh_working_copy(&root, &wc_gpkg)?;
         }
@@ -2240,7 +2360,9 @@ fn cmd_merge(branch: &str, abort: bool, cont: bool) -> Result<()> {
             for c in &result.conflicts {
                 println!("  {c}");
             }
-            println!("\nResolve with `ggt resolve` then `ggt merge --continue`.");
+            println!(
+                "\nResolve with `ggt resolve --ours` or `ggt resolve --theirs`, one path at a time or all at once, then `ggt merge --continue`."
+            );
         }
     }
     Ok(())
@@ -2261,9 +2383,10 @@ fn cmd_push(remote: &str, branch: Option<&str>) -> Result<()> {
 fn cmd_pull(remote: &str, branch: Option<&str>) -> Result<()> {
     let root = find_repo_root()?;
     let repo = Repository::open(&root)?;
+    let wc_gpkg = wc_path(&root)?;
+    refuse_to_discard_edits(&datasets_with_edits(&root, &wc_gpkg)?)?;
     let out = repo.pull(remote, branch)?;
     println!("{out}");
-    let wc_gpkg = wc_path(&root)?;
     if wc_gpkg.exists() {
         refresh_working_copy(&root, &wc_gpkg)?;
     }
@@ -2317,7 +2440,13 @@ fn cmd_restore(datasets: &[String], source: &str) -> Result<()> {
     }
     let wc_gpkg = wc_path(&root)?;
     if wc_gpkg.exists() {
-        refresh_working_copy(&root, &wc_gpkg)?;
+        let mut wc = GeoPackageWorkingCopy::open(&wc_gpkg)?;
+        for ds in datasets {
+            let meta = load_dataset_meta(&root, ds)?;
+            let feature_dir = root.join(ds).join(".table-dataset/feature");
+            let features = load_features_from_tree(&feature_dir, &meta)?;
+            write_dataset_to_working_copy(&root, &mut wc, ds, &meta, features)?;
+        }
     }
     Ok(())
 }
@@ -2336,6 +2465,10 @@ fn cmd_checkout(datasets: &[String]) -> Result<()> {
         bail!("No datasets found. Import data first.");
     }
 
+    let mut edited = datasets_with_edits(&root, &wc_gpkg)?;
+    edited.retain(|ds| ds_list.contains(ds));
+    refuse_to_discard_edits(&edited)?;
+
     let mut wc = GeoPackageWorkingCopy::open(&wc_gpkg)?;
     for ds in &ds_list {
         let meta_dir = root.join(ds).join(".table-dataset/meta");
@@ -2345,18 +2478,13 @@ fn cmd_checkout(datasets: &[String]) -> Result<()> {
         }
         let meta = load_dataset_meta(&root, ds)?;
         let feature_dir = root.join(ds).join(".table-dataset/feature");
-        let mut features = load_features_from_tree(&feature_dir, &meta)?;
-        let before = features.len();
-        retain_features_in_spatial_filter(&root, &meta.schema, &mut features);
-        if features.len() < before {
-            println!(
-                "  (spatial filter applied: {} of {} features)",
-                features.len(),
-                before
-            );
+        let features = load_features_from_tree(&feature_dir, &meta)?;
+        let total = features.len();
+        let written = write_dataset_to_working_copy(&root, &mut wc, ds, &meta, features)?;
+        if written < total {
+            println!("  (spatial filter applied: {written} of {total} features)");
         }
-        wc.checkout(ds, &meta, &features)?;
-        println!("Checked out {ds} ({} features)", features.len());
+        println!("Checked out {ds} ({written} features)");
     }
     println!("\nWorking copy: {}", wc_gpkg.display());
     Ok(())
@@ -2367,13 +2495,16 @@ fn cmd_create_workingcopy(target: &str) -> Result<()> {
         bail!("PostGIS working copies are not supported");
     }
     let root = find_repo_root()?;
-    let config_path = workingcopy_config_path(&root);
-    std::fs::create_dir_all(config_path.parent().unwrap())?;
-    std::fs::write(
-        &config_path,
-        serde_json::to_string(&serde_json::json!({ "path": target }))?,
+    refuse_to_discard_edits(&datasets_with_edits(&root, &wc_path(&root)?)?)?;
+    let path = root.join(target);
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    write_local_config(
+        &root,
+        WORKING_COPY_CONFIG,
+        &serde_json::json!({ "path": target }),
     )?;
-    let path = wc_path(&root)?;
     refresh_working_copy(&root, &path)?;
     println!("Created working copy: {}", path.display());
     Ok(())
@@ -2447,66 +2578,42 @@ fn cmd_resolve(
         return Ok(());
     }
 
-    let strategy = if theirs {
-        "theirs"
-    } else if ours {
-        "ours"
-    } else {
-        with_strategy.unwrap_or("ours")
-    };
-
-    let conflicts = match conflict {
-        Some(c) => vec![c.to_string()],
-        None => repo.list_conflicts()?,
-    };
-
+    let mut conflicts = repo.list_conflicts()?;
+    if let Some(conflict) = conflict {
+        conflicts.retain(|path| {
+            path == conflict || path.starts_with(&format!("{}/", conflict.trim_end_matches('/')))
+        });
+        if conflicts.is_empty() {
+            bail!("{conflict} has no conflict to resolve");
+        }
+    }
     if conflicts.is_empty() {
         println!("No conflicts to resolve.");
         return Ok(());
     }
 
-    match strategy {
-        "ours" | "theirs" => {
-            let git_strategy = format!("--{strategy}");
-            for path in &conflicts {
-                let _ = std::process::Command::new("git")
-                    .args(["checkout", &git_strategy, "--", path])
-                    .current_dir(&root)
-                    .output();
-            }
+    let strategy = if theirs {
+        "theirs"
+    } else if ours {
+        "ours"
+    } else {
+        with_strategy.context(
+            "choose a version with --ours, --theirs, --with ancestor, --with delete or --with workingcopy",
+        )?
+    };
+
+    for path in &conflicts {
+        match strategy {
+            "ours" => repo.take_conflict_version(path, ConflictVersion::Ours)?,
+            "theirs" => repo.take_conflict_version(path, ConflictVersion::Theirs)?,
+            "ancestor" => repo.take_conflict_version(path, ConflictVersion::Ancestor)?,
+            "delete" => repo.remove_worktree_file(path)?,
+            // git's merge result stays in the tree
+            "workingcopy" => {}
+            _ => bail!(
+                "unknown resolution strategy: {strategy}. Use: ours, theirs, ancestor, delete, workingcopy"
+            ),
         }
-        "ancestor" => {
-            let base = std::process::Command::new("git")
-                .args(["merge-base", "HEAD", "MERGE_HEAD"])
-                .current_dir(&root)
-                .output()
-                .context("failed to run git merge-base")?;
-            if !base.status.success() {
-                bail!(
-                    "no merge base for HEAD and MERGE_HEAD: {}",
-                    String::from_utf8_lossy(&base.stderr).trim()
-                );
-            }
-            let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
-            for path in &conflicts {
-                let _ = std::process::Command::new("git")
-                    .args(["checkout", &base, "--", path])
-                    .current_dir(&root)
-                    .output();
-            }
-        }
-        "delete" => {
-            for path in &conflicts {
-                let full = root.join(path);
-                let _ = std::fs::remove_file(&full);
-            }
-        }
-        "workingcopy" => {
-            // Accept whatever is in the working copy as-is
-        }
-        _ => bail!(
-            "unknown resolution strategy: {strategy}. Use: ours, theirs, ancestor, delete, workingcopy"
-        ),
     }
 
     let refs: Vec<&str> = conflicts.iter().map(|s| s.as_str()).collect();

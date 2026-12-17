@@ -24,6 +24,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: `ggt switch`, `merge`, `pull`, `checkout` and
+  `create-workingcopy` refuse when the working copy has uncommitted edits. They
+  used to delete them. `ggt switch -c` keeps the edits, `ggt restore` rebuilds
+  only the datasets it is given, and `ggt reset` discards edits.
+  `create-workingcopy` no longer replaces an existing file.
+- 2026-12-17: A conflicted merge keeps the other side's edits. `ggt commit` is
+  refused until the merge ends, `ggt resolve` needs a version to pick where it
+  used to take ours, and a side that deleted the feature resolves to a delete.
+  `ggt merge --continue` takes no branch and rebuilds the working copy.
+- 2026-12-17: A new feature never replaces one the spatial filter hides. New
+  keys start after the largest key in the dataset, and a commit that adds an
+  existing key is refused.
+- 2026-12-17: Edits to a dataset with a slash in its name are committed. They
+  were skipped without a message.
+- 2026-12-17: The working copy path and the spatial filter are stored in
+  `.git/geogit/`. They were committed in `.geogit/`, so a cloned repository
+  could make `ggt switch` delete a file outside it. To keep the settings of an
+  existing repository, move both files from `.geogit/` to `.git/geogit/`.
 - 2026-10-01: `ggt export --ref` reads every feature and legend through one
   `git cat-file --batch` process instead of one `git show` per file. CSV export
   writes text cells as they are, without added quotes or a 50 byte cut, and the

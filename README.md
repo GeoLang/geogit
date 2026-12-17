@@ -134,9 +134,11 @@ myproject/
 - The working copy is a GeoPackage. SQL triggers record inserts, updates and
   deletes, and `ggt commit` writes those rows into the tree.
 - `ggt switch`, `merge`, `pull`, `reset` and `restore` rebuild the working copy
-  from the tree.
+  from the tree. `switch`, `merge` and `pull` refuse when there are uncommitted
+  edits. `reset` discards them, and `restore` discards those of the datasets it
+  is given. `ggt switch -c` keeps them.
 - `ggt create-workingcopy <path>` puts the working copy at another path and
-  records it in `.geogit/workingcopy.json`.
+  records it in `.git/geogit/workingcopy.json`.
 
 ### Limits
 
@@ -144,6 +146,7 @@ myproject/
   feature-aware three-way merge, so two edits to the same feature conflict as
   opaque binary blobs. `ggt resolve --with ours|theirs|ancestor|delete` or
   `--ours`/`--theirs` picks a whole blob, then `ggt merge --continue` commits.
+  `ggt commit` is refused until then.
   `ggt resolve <path> --with-file feature.geojson` stores one GeoJSON feature
   as the resolved feature instead.
 - **Diff** between two commits lists changed blob paths only. Feature-level
@@ -153,7 +156,8 @@ myproject/
 - **Schema evolution** is not implemented. The schema is written once at import,
   so a column added or dropped in the working copy is ignored at commit time.
 - **Spatial filter** (`--spatial-filter minx,miny,maxx,maxy` on `init` and
-  `clone`) is stored in `.geogit/spatial-filter.json`. Imports, `checkout` and
+  `clone`) is stored in `.git/geogit/spatial-filter.json`, so a clone does not
+  inherit it. Imports, `checkout` and
   every working copy rebuild leave out features whose bounding box misses the
   bbox. The tree keeps every feature. The bbox is compared in the dataset's own
   CRS, with no reprojection.
@@ -188,7 +192,8 @@ myproject/
 | `ggt show [commit]` | Show a commit |
 | `ggt branch [name] [-d]` | List, create or delete branches |
 | `ggt switch <branch> [-c]` | Switch branches, `-c` creates the branch |
-| `ggt merge <branch> [--abort] [--continue]` | Merge a branch with `git merge` |
+| `ggt merge <branch>` | Merge a branch with `git merge` |
+| `ggt merge --continue\|--abort` | Finish or drop a conflicted merge |
 | `ggt push [remote] [branch]` | Push, `origin` by default |
 | `ggt pull [remote] [branch]` | Pull, `origin` by default |
 | `ggt remote add\|remove\|ls` | Manage remotes |

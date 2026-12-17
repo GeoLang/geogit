@@ -29,6 +29,5 @@ pub trait WorkingCopy {
         features: &[(Vec<ColumnValue>, HashMap<String, ColumnValue>)],
     ) -> Result<()>;
 
-    /// List all datasets in the working copy.
-    fn list_datasets(&self) -> Result<Vec<String>>;
+    fn list_tables(&self) -> Result<Vec<String>>;
 }

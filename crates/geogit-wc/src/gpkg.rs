@@ -16,6 +16,10 @@ use crate::traits::WorkingCopy;
 
 const DEFAULT_SRS_ID: i32 = 4326;
 
+pub fn table_name(dataset_path: &str) -> String {
+    dataset_path.replace('/', "_")
+}
+
 /// GeoPackage working copy.
 ///
 /// Stores datasets as tables in a GeoPackage (.gpkg) SQLite database.
@@ -96,7 +100,7 @@ impl GeoPackageWorkingCopy {
 
     /// Clear tracking data for a dataset (after syncing changes to tree).
     pub fn clear_tracking(&self, dataset_path: &str) -> Result<()> {
-        let table_name = dataset_path.replace('/', "_");
+        let table_name = table_name(dataset_path);
         self.tracker
             .clear(&self.conn, &table_name)
             .context("failed to clear tracking")?;
@@ -104,10 +108,21 @@ impl GeoPackageWorkingCopy {
     }
 
     pub fn clear_feature_tracking(&self, dataset_path: &str, pk: &str) -> Result<()> {
-        let table_name = dataset_path.replace('/', "_");
+        let table_name = table_name(dataset_path);
         self.tracker
             .clear_feature(&self.conn, &table_name, pk)
             .context("failed to clear feature tracking")?;
+        Ok(())
+    }
+
+    pub fn reserve_keys_up_to(&self, dataset_path: &str, key: i64) -> Result<()> {
+        let table_name = table_name(dataset_path);
+        self.conn
+            .execute("DELETE FROM sqlite_sequence WHERE name = ?1", [&table_name])?;
+        self.conn.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+            rusqlite::params![table_name, key],
+        )?;
         Ok(())
     }
 
@@ -218,14 +233,25 @@ impl WorkingCopy for GeoPackageWorkingCopy {
         meta: &DatasetMeta,
         features: &[(Vec<ColumnValue>, HashMap<String, ColumnValue>)],
     ) -> Result<()> {
-        let table_name = dataset_path.replace('/', "_");
+        let table_name = table_name(dataset_path);
 
         // Build CREATE TABLE
         let mut col_defs = Vec::new();
         let mut pk_cols = Vec::new();
         let mut geom_col = None;
+        let key_columns = meta.schema.primary_key_columns();
+        let has_integer_key =
+            matches!(key_columns[..], [key] if key.data_type == DataType::Integer);
 
         for col in &meta.schema.0 {
+            if has_integer_key && col.primary_key_index.is_some() {
+                // sqlite gives a new row the largest key plus one, and autoincrement also skips reserved keys
+                col_defs.push(format!(
+                    "\"{}\" INTEGER PRIMARY KEY AUTOINCREMENT",
+                    col.name
+                ));
+                continue;
+            }
             if col.data_type == DataType::Geometry {
                 geom_col = Some(col.clone());
                 col_defs.push(format!("\"{}\" BLOB", col.name));
@@ -371,7 +397,7 @@ impl WorkingCopy for GeoPackageWorkingCopy {
     }
 
     fn status(&self, dataset_path: &str) -> Result<Vec<FeatureDelta>> {
-        let table_name = dataset_path.replace('/', "_");
+        let table_name = table_name(dataset_path);
         let changes = self.tracker.get_changes(&self.conn, &table_name)?;
         if changes.is_empty() {
             return Ok(Vec::new());
@@ -428,14 +454,31 @@ impl WorkingCopy for GeoPackageWorkingCopy {
         meta: &DatasetMeta,
         features: &[(Vec<ColumnValue>, HashMap<String, ColumnValue>)],
     ) -> Result<()> {
-        let table_name = dataset_path.replace('/', "_");
-        // Drop and recreate
+        let table_name = table_name(dataset_path);
         self.conn
             .execute(&format!("DROP TABLE IF EXISTS \"{table_name}\""), [])?;
+        for column in &meta.schema.0 {
+            if column.data_type == DataType::Geometry {
+                // qgis and gdal keep a spatial index in a table of this name
+                self.conn.execute(
+                    &format!(
+                        "DROP TABLE IF EXISTS \"rtree_{table_name}_{}\"",
+                        column.name
+                    ),
+                    [],
+                )?;
+            }
+        }
+        if self.conn.table_exists(None, "gpkg_extensions")? {
+            self.conn.execute(
+                "DELETE FROM gpkg_extensions WHERE table_name = ?1",
+                [&table_name],
+            )?;
+        }
         self.checkout(dataset_path, meta, features)
     }
 
-    fn list_datasets(&self) -> Result<Vec<String>> {
+    fn list_tables(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
             .prepare("SELECT table_name FROM gpkg_contents WHERE data_type = 'features'")?;
@@ -756,7 +799,7 @@ mod tests {
             .unwrap();
 
         // Verify datasets
-        let datasets = wc.list_datasets().unwrap();
+        let datasets = wc.list_tables().unwrap();
         assert_eq!(datasets, vec!["cities"]);
 
         // Verify rows were inserted

@@ -172,7 +172,7 @@ ggt push origin master</pre>
 <tr><th>Command</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>ggt init [dir] [--import src] [--spatial-filter bbox]</code></td><td>Initialize a new GeoGit repository. A bbox filter is stored in <code>.geogit/spatial-filter.json</code>, and the working copy leaves out features whose bounding box misses it. The tree keeps every feature</td></tr>
+<tr><td><code>ggt init [dir] [--import src] [--spatial-filter bbox]</code></td><td>Initialize a new GeoGit repository. A bbox filter is stored in <code>.git/geogit/spatial-filter.json</code>, and the working copy leaves out features whose bounding box misses it. The tree keeps every feature</td></tr>
 <tr><td><code>ggt clone &lt;url&gt; [dest] [--spatial-filter bbox]</code></td><td>Clone a remote repository</td></tr>
 <tr><td><code>ggt import GPKG:file.gpkg</code></td><td>Import a GeoPackage, a Shapefile with <code>SHP:</code>, or a PostGIS database with a <code>postgresql://</code> connection string</td></tr>
 <tr><td><code>ggt status</code></td><td>Show working copy changes</td></tr>
@@ -182,11 +182,11 @@ ggt push origin master</pre>
 <tr><td><code>ggt show [commit]</code></td><td>Display commit details</td></tr>
 <tr><td><code>ggt branch [name] [-d]</code></td><td>List/create/delete branches</td></tr>
 <tr><td><code>ggt switch &lt;branch&gt; [-c]</code></td><td>Switch branches</td></tr>
-<tr><td><code>ggt merge &lt;branch&gt; [--abort] [--continue]</code></td><td>Merge a branch with plain <code>git merge</code>. Feature-aware three-way merge is not implemented</td></tr>
+<tr><td><code>ggt merge &lt;branch&gt;</code>, <code>ggt merge --continue|--abort</code></td><td>Merge a branch with plain <code>git merge</code>, then finish or drop a conflicted merge. Feature-aware three-way merge is not implemented</td></tr>
 <tr><td><code>ggt push [remote] [branch]</code></td><td>Push to a remote</td></tr>
 <tr><td><code>ggt pull [remote] [branch]</code></td><td>Pull from a remote</td></tr>
 <tr><td><code>ggt remote add|remove|ls</code></td><td>Manage remotes</td></tr>
-<tr><td><code>ggt reset [target]</code></td><td>Reset working copy to commit</td></tr>
+<tr><td><code>ggt reset [target]</code></td><td>Reset working copy to commit and discard uncommitted edits</td></tr>
 <tr><td><code>ggt restore &lt;datasets&gt;</code></td><td>Restore datasets from a commit</td></tr>
 <tr><td><code>ggt checkout [datasets]</code></td><td>Checkout tree to working copy</td></tr>
 <tr><td><code>ggt conflicts [ls|abort]</code></td><td>View/manage merge conflicts</td></tr>
@@ -198,7 +198,7 @@ ggt push origin master</pre>
 <tr><td><code>ggt license set|show</code></td><td>Dataset license management</td></tr>
 <tr><td><code>ggt pointcloud import|ls|info</code></td><td>Point cloud datasets (LAS/LAZ)</td></tr>
 <tr><td><code>ggt raster import|ls|info</code></td><td>Raster datasets (GeoTIFF)</td></tr>
-<tr><td><code>ggt create-workingcopy &lt;path&gt;</code></td><td>Create the GeoPackage working copy at <code>&lt;path&gt;</code>, recorded in <code>.geogit/workingcopy.json</code> so status, commit, diff and checkout read it. PostGIS targets are refused</td></tr>
+<tr><td><code>ggt create-workingcopy &lt;path&gt;</code></td><td>Create the GeoPackage working copy at <code>&lt;path&gt;</code>, recorded in <code>.git/geogit/workingcopy.json</code> so status, commit, diff and checkout read it. PostGIS targets are refused</td></tr>
 <tr><td><code>ggt lfs+ ls-files|fetch|gc</code></td><td>Manage Git LFS objects</td></tr>
 <tr><td><code>ggt version</code></td><td>Show version information</td></tr>
 </tbody>

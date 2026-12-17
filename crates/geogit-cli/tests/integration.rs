@@ -201,8 +201,8 @@ fn test_init_with_spatial_filter() {
     );
     assert!(success, "init failed");
     assert!(stdout.contains("Spatial filter set"));
-    assert!(target.join(".geogit/spatial-filter.json").exists());
-    let content = fs::read_to_string(target.join(".geogit/spatial-filter.json")).unwrap();
+    assert!(target.join(".git/geogit/spatial-filter.json").exists());
+    let content = fs::read_to_string(target.join(".git/geogit/spatial-filter.json")).unwrap();
     assert!(content.contains("-180,-90,180,90"));
 }
 
@@ -1265,7 +1265,7 @@ fn test_create_workingcopy_gpkg() {
     assert!(stdout.contains("Created working copy"));
     assert!(repo.join(wc_path).exists());
 
-    let config = fs::read_to_string(repo.join(".geogit/workingcopy.json")).unwrap();
+    let config = fs::read_to_string(repo.join(".git/geogit/workingcopy.json")).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&config).unwrap();
     assert_eq!(parsed["path"], wc_path);
 
@@ -1296,7 +1296,7 @@ fn test_create_workingcopy_rejects_postgis() {
         stderr.contains("PostGIS working copies are not supported"),
         "unexpected error: {stderr}"
     );
-    assert!(!repo.join(".geogit/workingcopy.json").exists());
+    assert!(!repo.join(".git/geogit/workingcopy.json").exists());
 }
 
 #[test]
@@ -1580,7 +1580,7 @@ fn test_spatial_filter_checkout() {
     setup_git_config(&repo);
 
     // Verify filter file
-    let filter_path = repo.join(".geogit/spatial-filter.json");
+    let filter_path = repo.join(".git/geogit/spatial-filter.json");
     assert!(filter_path.exists());
     let content = fs::read_to_string(&filter_path).unwrap();
     assert!(content.contains("0,0,1,1"));
@@ -1634,6 +1634,317 @@ fn test_spatial_filter_excludes_features_outside_the_bbox() {
     let (_, stderr, success) = run(&repo, &["checkout"]);
     assert!(success, "checkout failed: {stderr}");
     assert_eq!(working_copy_names(), vec!["Tokyo".to_string()]);
+}
+
+fn repo_with_cities(dir: &TempDir, init_args: &[&str], import_args: &[&str]) -> PathBuf {
+    let repo = dir.path().join("repo");
+    let mut args = vec!["init", repo.to_str().unwrap()];
+    args.extend(init_args);
+    run(dir.path(), &args);
+    setup_git_config(&repo);
+
+    let gpkg = dir.path().join("data.gpkg");
+    create_test_gpkg(&gpkg);
+    let source = format!("GPKG:{}", gpkg.display());
+    let mut args = vec!["import", source.as_str()];
+    args.extend(import_args);
+    succeed(&repo, &args);
+    succeed(&repo, &["commit", "-m", "Import"]);
+    repo
+}
+
+fn succeed(repo: &Path, args: &[&str]) -> String {
+    let (stdout, stderr, success) = run(repo, args);
+    assert!(success, "{args:?} failed: {stdout}{stderr}");
+    stdout
+}
+
+fn refused(repo: &Path, args: &[&str]) -> String {
+    let (stdout, stderr, success) = run(repo, args);
+    assert!(!success, "{args:?} was not refused: {stdout}");
+    stderr
+}
+
+fn edit_working_copy(repo: &Path, sql: &str) {
+    rusqlite::Connection::open(repo.join("repo.gpkg"))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+fn working_copy_population(repo: &Path, table: &str, fid: i64) -> Option<i64> {
+    rusqlite::Connection::open(repo.join("repo.gpkg"))
+        .unwrap()
+        .prepare(&format!("SELECT population FROM {table} WHERE fid = ?1"))
+        .unwrap()
+        .query_map([fid], |row| row.get(0))
+        .unwrap()
+        .next()
+        .map(|population| population.unwrap())
+}
+
+fn committed_populations(repo: &Path, dataset: &str) -> Vec<(i64, i64)> {
+    let csv_path = repo.parent().unwrap().join("committed.csv");
+    succeed(
+        repo,
+        &[
+            "export",
+            dataset,
+            csv_path.to_str().unwrap(),
+            "--ref",
+            "HEAD",
+        ],
+    );
+    let mut reader = csv::Reader::from_path(&csv_path).unwrap();
+    let headers = reader.headers().unwrap().clone();
+    let column = |name: &str| headers.iter().position(|header| header == name).unwrap();
+    let (fid, population) = (column("fid"), column("population"));
+    let mut populations: Vec<(i64, i64)> = reader
+        .records()
+        .map(|record| {
+            let record = record.unwrap();
+            (
+                record[fid].parse().unwrap(),
+                record[population].parse().unwrap(),
+            )
+        })
+        .collect();
+    populations.sort();
+    populations
+}
+
+#[test]
+fn test_commands_that_rebuild_the_working_copy_refuse_uncommitted_edits() {
+    let dir = tempdir("uncommitted-edits");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    succeed(&repo, &["branch", "other"]);
+    edit_working_copy(&repo, "UPDATE cities SET population = 5 WHERE fid = 1");
+
+    for args in [
+        &["switch", "other"][..],
+        &["merge", "other"],
+        &["pull"],
+        &["checkout"],
+        &["create-workingcopy", "second.gpkg"],
+    ] {
+        let stderr = refused(&repo, args);
+        assert!(stderr.contains("uncommitted edits in cities"), "{stderr}");
+        assert_eq!(working_copy_population(&repo, "cities", 1), Some(5));
+    }
+
+    succeed(&repo, &["switch", "-c", "edits"]);
+    assert_eq!(working_copy_population(&repo, "cities", 1), Some(5));
+    succeed(&repo, &["reset"]);
+    assert_eq!(working_copy_population(&repo, "cities", 1), Some(13960000));
+}
+
+#[test]
+fn test_restore_leaves_edits_to_other_datasets() {
+    let dir = tempdir("restore-one");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    let source = format!("GPKG:{}", dir.path().join("data.gpkg").display());
+    succeed(&repo, &["import", &source, "--name", "towns"]);
+    succeed(&repo, &["commit", "-m", "Towns"]);
+    edit_working_copy(
+        &repo,
+        "UPDATE cities SET population = 5; UPDATE towns SET population = 6;
+         INSERT INTO cities (name, population) VALUES ('Osaka', 7);",
+    );
+
+    succeed(&repo, &["restore", "cities"]);
+
+    assert_eq!(working_copy_population(&repo, "cities", 1), Some(13960000));
+    assert_eq!(working_copy_population(&repo, "cities", 4), None);
+    assert_eq!(working_copy_population(&repo, "towns", 1), Some(6));
+    let status = succeed(&repo, &["status"]);
+    assert!(
+        status.contains("towns/") && !status.contains("cities/"),
+        "{status}"
+    );
+}
+
+#[test]
+fn test_create_workingcopy_leaves_an_existing_file_alone() {
+    let dir = tempdir("create-wc-existing");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    let existing = dir.path().join("data.gpkg");
+    let before = fs::read(&existing).unwrap();
+
+    let stderr = refused(&repo, &["create-workingcopy", existing.to_str().unwrap()]);
+
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert_eq!(fs::read(&existing).unwrap(), before);
+}
+
+fn repo_with_conflicted_merge(dir: &TempDir, feature_edit: &str, master_edit: &str) -> PathBuf {
+    let repo = repo_with_cities(dir, &[], &[]);
+    succeed(&repo, &["switch", "-c", "feature"]);
+    edit_working_copy(&repo, feature_edit);
+    succeed(&repo, &["commit", "-m", "Feature edit"]);
+    succeed(&repo, &["switch", "master"]);
+    edit_working_copy(&repo, master_edit);
+    succeed(&repo, &["commit", "-m", "Master edit"]);
+    let stdout = succeed(&repo, &["merge", "feature"]);
+    assert!(stdout.contains("Conflicts:"), "{stdout}");
+    repo
+}
+
+#[test]
+fn test_conflicted_merge_keeps_the_edits_of_the_other_side() {
+    let dir = tempdir("merge-keeps-theirs");
+    let repo = repo_with_conflicted_merge(
+        &dir,
+        "UPDATE cities SET population = 11 WHERE fid = 1;
+         UPDATE cities SET population = 12 WHERE fid = 2;",
+        "UPDATE cities SET population = 21 WHERE fid = 1;",
+    );
+
+    let stderr = refused(&repo, &["commit", "-m", "Too early"]);
+    assert!(stderr.contains("merge is in progress"), "{stderr}");
+    let stderr = refused(&repo, &["resolve"]);
+    assert!(stderr.contains("--theirs"), "{stderr}");
+
+    succeed(&repo, &["resolve", "--theirs"]);
+    succeed(&repo, &["merge", "--continue"]);
+
+    let merged = [(1, 11), (2, 12), (3, 24870895)];
+    assert_eq!(committed_populations(&repo, "cities"), merged);
+    assert_eq!(working_copy_population(&repo, "cities", 1), Some(11));
+    assert_eq!(working_copy_population(&repo, "cities", 2), Some(12));
+}
+
+#[test]
+fn test_merge_continue_refuses_edits_made_during_the_merge() {
+    let dir = tempdir("merge-edits");
+    let repo = repo_with_conflicted_merge(
+        &dir,
+        "UPDATE cities SET population = 11 WHERE fid = 1",
+        "UPDATE cities SET population = 21 WHERE fid = 1",
+    );
+    edit_working_copy(&repo, "UPDATE cities SET population = 33 WHERE fid = 3");
+    succeed(&repo, &["resolve", "--ours"]);
+
+    let stderr = refused(&repo, &["merge", "--continue"]);
+    assert!(stderr.contains("cities changed"), "{stderr}");
+
+    succeed(&repo, &["merge", "--abort"]);
+    succeed(&repo, &["commit", "-m", "Edit made during the merge"]);
+    assert_eq!(
+        committed_populations(&repo, "cities"),
+        [(1, 21), (2, 11034555), (3, 33)]
+    );
+}
+
+#[test]
+fn test_resolve_removes_a_feature_the_chosen_side_deleted() {
+    let dir = tempdir("resolve-deleted");
+    let repo = repo_with_conflicted_merge(
+        &dir,
+        "DELETE FROM cities WHERE fid = 1",
+        "UPDATE cities SET population = 21 WHERE fid = 1",
+    );
+
+    succeed(&repo, &["resolve", "--theirs"]);
+    succeed(&repo, &["merge", "--continue"]);
+
+    assert_eq!(
+        committed_populations(&repo, "cities"),
+        [(2, 11034555), (3, 24870895)]
+    );
+}
+
+#[test]
+fn test_new_features_never_replace_ones_hidden_by_the_spatial_filter() {
+    let dir = tempdir("filter-keys");
+    // holds Tokyo, leaves out Delhi and Shanghai
+    let repo = repo_with_cities(&dir, &["--spatial-filter", "130,30,140,40"], &[]);
+    let everything = [(1, 13960000), (2, 11034555), (3, 24870895), (4, 7)];
+
+    edit_working_copy(
+        &repo,
+        "INSERT INTO cities (name, population) VALUES ('Osaka', 7)",
+    );
+    succeed(&repo, &["commit", "-m", "Osaka"]);
+    assert_eq!(committed_populations(&repo, "cities"), everything);
+
+    edit_working_copy(
+        &repo,
+        "INSERT INTO cities (fid, name, population) VALUES (2, 'Kyoto', 8)",
+    );
+    let stderr = refused(&repo, &["commit", "-m", "Kyoto"]);
+    assert!(stderr.contains("already has a feature 2"), "{stderr}");
+    assert_eq!(committed_populations(&repo, "cities"), everything);
+}
+
+#[test]
+fn test_commit_replaces_a_feature_deleted_and_added_again() {
+    let dir = tempdir("delete-insert");
+    let repo = repo_with_cities(&dir, &[], &[]);
+    edit_working_copy(
+        &repo,
+        "DELETE FROM cities WHERE fid = 1;
+         INSERT INTO cities (fid, name, population) VALUES (1, 'Edo', 1);",
+    );
+
+    succeed(&repo, &["commit", "-m", "Edo"]);
+
+    assert_eq!(
+        committed_populations(&repo, "cities"),
+        [(1, 1), (2, 11034555), (3, 24870895)]
+    );
+}
+
+#[test]
+fn test_edits_to_a_dataset_with_a_slash_in_its_name_are_committed() {
+    let dir = tempdir("slash-name");
+    let repo = repo_with_cities(&dir, &[], &["--name", "county/cities"]);
+    edit_working_copy(
+        &repo,
+        "UPDATE county_cities SET population = 5 WHERE fid = 1",
+    );
+    let status = succeed(&repo, &["status"]);
+    assert!(status.contains("county/cities/"), "{status}");
+
+    succeed(&repo, &["commit", "-m", "Edit"]);
+
+    assert_eq!(
+        committed_populations(&repo, "county/cities"),
+        [(1, 5), (2, 11034555), (3, 24870895)]
+    );
+}
+
+#[test]
+fn test_a_cloned_repository_cannot_choose_the_working_copy_path() {
+    let dir = tempdir("cloned-config");
+    let repo = repo_with_cities(&dir, &["--spatial-filter", "130,30,140,40"], &[]);
+    let victim = dir.path().join("notes.txt");
+    fs::write(&victim, "notes").unwrap();
+    fs::create_dir(repo.join(".geogit")).unwrap();
+    fs::write(
+        repo.join(".geogit/workingcopy.json"),
+        serde_json::json!({ "path": victim }).to_string(),
+    )
+    .unwrap();
+    succeed(&repo, &["commit", "-m", "Config"]);
+    succeed(&repo, &["branch", "other"]);
+
+    let clone = dir.path().join("clone");
+    succeed(
+        dir.path(),
+        &["clone", repo.to_str().unwrap(), clone.to_str().unwrap()],
+    );
+    succeed(&clone, &["checkout"]);
+    succeed(&clone, &["switch", "other"]);
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "notes");
+    let rows: i64 = rusqlite::Connection::open(clone.join("clone.gpkg"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM cities", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        rows, 3,
+        "a spatial filter stays in the repository it was set in"
+    );
 }
 
 #[test]

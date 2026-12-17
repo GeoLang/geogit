@@ -43,6 +43,28 @@ impl Repository {
         })
     }
 
+    pub fn git_dir(&self) -> Result<PathBuf> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--absolute-git-dir"])
+            .current_dir(&self.workdir)
+            .output()
+            .context("failed to run git rev-parse")?;
+
+        if !output.status.success() {
+            bail!(
+                "git rev-parse failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(PathBuf::from(
+            String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']),
+        ))
+    }
+
+    pub fn merge_in_progress(&self) -> Result<bool> {
+        Ok(self.git_dir()?.join("MERGE_HEAD").exists())
+    }
+
     /// Get the HEAD commit hash, if any.
     pub fn head_commit(&self) -> Result<Option<String>> {
         let output = Command::new("git")
@@ -553,16 +575,70 @@ impl Repository {
     /// List files with merge conflicts.
     pub fn list_conflicts(&self) -> Result<Vec<String>> {
         let output = Command::new("git")
-            .args(["diff", "--name-only", "--diff-filter=U"])
+            // git quotes non-ascii paths unless -z is given
+            .args(["diff", "--name-only", "--diff-filter=U", "-z"])
             .current_dir(&self.workdir)
             .output()
             .context("failed to list conflicts")?;
 
         Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|s| s.to_string())
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| path.to_string())
             .collect())
+    }
+
+    pub fn take_conflict_version(&self, path: &str, version: ConflictVersion) -> Result<()> {
+        let unmerged = Command::new("git")
+            .args(["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"])
+            .arg(path)
+            .current_dir(&self.workdir)
+            .output()
+            .context("failed to run git ls-files")?;
+        if !unmerged.status.success() {
+            bail!(
+                "git ls-files failed: {}",
+                String::from_utf8_lossy(&unmerged.stderr)
+            );
+        }
+
+        // ls-files prints "mode hash stage<tab>path" for each version git has
+        let stage = version as u8;
+        let version_exists = String::from_utf8_lossy(&unmerged.stdout)
+            .split('\0')
+            .filter_map(|entry| entry.split_once('\t'))
+            .any(|(version, _)| version.ends_with(&format!(" {stage}")));
+        if !version_exists {
+            return self.remove_worktree_file(path);
+        }
+
+        let output = Command::new("git")
+            .args([
+                "checkout-index",
+                "--force",
+                &format!("--stage={stage}"),
+                "--",
+            ])
+            .arg(path)
+            .current_dir(&self.workdir)
+            .output()
+            .context("failed to run git checkout-index")?;
+        if !output.status.success() {
+            bail!(
+                "git checkout-index failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    pub fn remove_worktree_file(&self, path: &str) -> Result<()> {
+        match std::fs::remove_file(self.workdir.join(path)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("failed to remove {path}"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Mark conflicts as resolved by staging files.
@@ -661,6 +737,14 @@ impl Repository {
 
         Ok(entries)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ConflictVersion {
+    // git numbers the versions of an unmerged path this way
+    Ancestor = 1,
+    Ours = 2,
+    Theirs = 3,
 }
 
 /// Result of a merge operation.
