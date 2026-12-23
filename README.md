@@ -96,8 +96,18 @@ geometry header: the EPSG code when the identifier has one, and otherwise the
 number Kart's hash of the identifier gives, in Kart's 200000 to 209199 custom
 range.
 
-Feature blobs from Kart's own test repositories decode and re-encode byte for
-byte. No command has been run against a whole Kart repository.
+`ggt clone` reads a Kart repository of V3 table datasets. Three of Kart's own test
+repositories, with integer and text keys, clone, check out, export and commit
+edits, and writing every feature again gives Kart's blobs byte for byte. Not read
+from a Kart repository:
+
+- a repository in Kart's working directory. Clone it first, because Kart locks
+  its index against Git commands
+- V2 datasets (`.sno-dataset`)
+- `<dataset>/metadata.xml`. `ggt metadata` uses `meta/metadata.xml`
+- `meta/tags.json` and `meta/generated-pks.json`, which stay in the repository
+- on Windows, any dataset with a CRS, because Kart's `EPSG:4326.wkt` is not a
+  file name there
 
 ```
 myproject/
@@ -131,18 +141,70 @@ myproject/
 ```
 
 - The files under `feature/` are in Git and not on disk. `ggt` excludes them with
-  a Git sparse checkout, and writes them with `git fast-import`. A conflicted
-  feature is on disk until the merge ends. `git ls-files` lists them, and
-  `git show :<path>` prints one.
+  a Git sparse checkout, and writes them with `git fast-import`. `git ls-files`
+  lists them, and `git show :<path>` prints one.
 - Unchanged features keep the same blob across commits, so Git stores them once.
 - The working copy is a GeoPackage. SQL triggers record inserts, updates and
   deletes, and `ggt commit` writes those rows into the tree.
-- `ggt switch`, `merge`, `pull`, `reset` and `restore` rebuild the working copy
-  from the tree. `switch`, `merge` and `pull` refuse when there are uncommitted
+- `ggt switch`, `reset` and `restore` rebuild the working copy from the tree.
+  `merge` and `pull` write only the features they changed, and rebuild a dataset
+  whose schema changed. `switch`, `merge` and `pull` refuse when there are uncommitted
   edits. `reset` discards them, and `restore` discards those of the datasets it
   is given. `ggt switch -c` keeps them.
 - `ggt create-workingcopy <path>` puts the working copy at another path and
   records it in `.git/geogit/workingcopy.json`.
+
+### Merge
+
+`ggt merge` and `ggt pull` compare each feature with the common ancestor, one
+attribute at a time. The geometry is one attribute.
+
+| The two sides | Result |
+|---------------|--------|
+| edit different attributes of a feature | both edits are kept |
+| set an attribute to the same value | merged |
+| set an attribute to different values | conflict |
+| edit a feature, delete it | conflict |
+| insert the same key with different values | conflict |
+| add a column on one side or on both | every added column is kept |
+| drop a column, leave it unedited | the column is dropped |
+
+The merge is refused, and the repository is left as it was, when the two sides:
+
+- add different columns with the same name
+- change the definition of one column differently
+- change a column's type or coordinate system on one side
+- drop a column that the other side edited or changed
+- have different primary keys or feature paths
+- add a dataset with the same name, or delete one that the other side changed
+
+A conflict prints the feature's path and key, and the ancestor, our and their
+value of each attribute. `ggt conflicts` prints them again.
+
+```bash
+ggt merge update-parcels
+# parcels/.table-dataset/feature/A/A/A/A/kQE=
+#   parcels feature 1
+#     zone: ancestor "R1", ours "R2", theirs "C1"
+ggt resolve --attribute zone --theirs   # only this attribute
+ggt merge --continue                    # or ggt merge --abort
+```
+
+Without `--attribute`, `ggt resolve --ours` or `--theirs` takes that side's value
+for every attribute in conflict, and keeps the edits of the other side that do
+not conflict. When one side deleted the feature, or both inserted its key, it
+takes that side's whole feature. `--with ancestor` takes the whole feature from
+the common ancestor.
+`ggt resolve <path> --with-file feature.geojson` stores one GeoJSON feature
+instead. `ggt commit` is refused until the merge ends.
+
+When two branches have merged each other before, they can have several common
+ancestors. `ggt` merges those ancestors first with the same rules and compares
+with the result. An attribute in conflict between the ancestors takes the value
+from their common ancestor.
+
+Files outside `feature/` and the schema, such as metadata, are merged by Git
+line by line, with rename detection off.
 
 ### Limits
 
@@ -150,19 +212,13 @@ myproject/
   Committing one edit takes 0.3 seconds with 100,000 features and 3 seconds with
   a million. Switching branches rebuilds the working copy, which takes 14
   seconds with a million.
-- **Merge** runs plain `git merge` on the feature blobs. There is no
-  feature-aware three-way merge, so two edits to the same feature conflict as
-  opaque binary blobs. `ggt resolve --with ours|theirs|ancestor|delete` or
-  `--ours`/`--theirs` picks a whole blob, then `ggt merge --continue` commits.
-  `ggt commit` is refused until then.
-  `ggt resolve <path> --with-file feature.geojson` stores one GeoJSON feature
-  as the resolved feature instead.
 - **Diff** between two commits lists changed blob paths only. Feature-level
   diffs with old and new values cover the working copy against the last commit.
   Dataset names after `--` limit either diff to those datasets. A `dataset:pk`
   filter limits it to the dataset, not the feature.
-- **Schema evolution** is not implemented. The schema is written once at import,
-  so a column added or dropped in the working copy is ignored at commit time.
+- **Schema evolution** in the working copy is not implemented. A column added or
+  dropped there is ignored at commit time. `ggt import --replace` changes the
+  schema.
 - **Spatial filter** (`--spatial-filter minx,miny,maxx,maxy` on `init` and
   `clone`) is stored in `.git/geogit/spatial-filter.json`, so a clone does not
   inherit it. Imports, `checkout` and
@@ -200,17 +256,17 @@ myproject/
 | `ggt show [commit]` | Show a commit |
 | `ggt branch [name] [-d]` | List, create or delete branches |
 | `ggt switch <branch> [-c]` | Switch branches, `-c` creates the branch |
-| `ggt merge <branch>` | Merge a branch with `git merge` |
+| `ggt merge <branch>` | Merge a branch feature by feature, one attribute at a time |
 | `ggt merge --continue\|--abort` | Finish or drop a conflicted merge |
 | `ggt push [remote] [branch]` | Push, `origin` by default |
-| `ggt pull [remote] [branch]` | Pull, `origin` by default |
+| `ggt pull [remote] [branch]` | Fetch and merge like `ggt merge`, `origin` by default |
 | `ggt remote add\|remove\|ls` | Manage remotes |
 | `ggt reset [target]` | `git reset --hard` to a commit and rebuild the working copy |
 | `ggt restore <datasets> [--source REF]` | Restore datasets from a commit |
 | `ggt checkout [datasets]` | Write datasets from the tree into the working copy |
 | `ggt create-workingcopy <path>` | Create the GeoPackage working copy at `<path>` |
-| `ggt conflicts [ls\|abort]` | List merge conflicts or abort the merge |
-| `ggt resolve [path] [--with STRATEGY] [--ours] [--theirs] [--with-file FILE]` | Resolve conflicts, all of them when no path is given. `--with-file` needs a feature path and a GeoJSON feature |
+| `ggt conflicts [ls\|abort]` | List merge conflicts with their values, or abort the merge |
+| `ggt resolve [path] [--with STRATEGY] [--ours] [--theirs] [--attribute NAME] [--with-file FILE]` | Resolve conflicts, all of them when no path is given. `STRATEGY` is `ours`, `theirs`, `ancestor`, `delete` or `workingcopy`. `--ours` and `--theirs` keep the other side's edits that do not conflict. `--attribute` resolves one attribute. `--with-file` needs a feature path and a GeoJSON feature |
 | `ggt export <ds> <path> [--ref REF]` | Export to GPKG, GeoJSON or CSV. `--ref` reads the schema, CRS, description and features from `REF` and leaves the working tree alone. `--list-formats` prints the format names |
 | `ggt data ls\|info\|schema` | Inspect datasets |
 | `ggt files add\|ls\|rm` | Manage versioned files |

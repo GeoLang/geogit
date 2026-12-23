@@ -1,5 +1,8 @@
 use geogit_encoding::feature::StoredFeature;
 use geogit_encoding::geometry::geometry_value_to_geojson;
+use geogit_encoding::legend::Legend;
+use geogit_encoding::path::PathStructure;
+use geogit_encoding::schema::Schema;
 use geogit_encoding::value::ColumnValue;
 
 // koordinates/kart tests/data/points.tgz, repo commit 1582725, feature nz_pa_points_topo_150k/.table-dataset/feature/A/A/A/A/kQ0=
@@ -88,4 +91,27 @@ fn decodes_feature_written_before_the_geometry_extension() {
     assert_eq!(json["type"], "Point");
     assert_eq!(json["coordinates"][0], 1.0);
     assert_eq!(json["coordinates"][1], 2.0);
+}
+
+// the dataset the point feature is from, legend 5836ddaa0c9e5dd4438f730f30d4eb45d7dc615e
+const KART_POINT_LEGEND: &[u8] = include_bytes!("fixtures/kart_points_dataset/legend.msgpack");
+const KART_POINT_SCHEMA: &[u8] = include_bytes!("fixtures/kart_points_dataset/schema.json");
+
+#[test]
+fn a_schema_gives_the_legend_kart_wrote_for_it() {
+    let schema: Schema = serde_json::from_slice(KART_POINT_SCHEMA).unwrap();
+    let legend = Legend::from_msgpack(KART_POINT_LEGEND).unwrap();
+    assert_eq!(legend.primary_key_columns.len(), 1);
+    assert_eq!(legend.value_columns.len(), 5);
+
+    assert_eq!(schema.legend(), legend);
+    assert_eq!(schema.legend().to_msgpack(), KART_POINT_LEGEND);
+    assert_eq!(legend.hash(), "5836ddaa0c9e5dd4438f730f30d4eb45d7dc615e");
+}
+
+#[test]
+fn features_without_a_path_structure_have_karts_legacy_paths() {
+    // kart's MsgpackHashPathEncoder uses the first two bytes of sha256(msgpack([13]))
+    let path = PathStructure::KART_LEGACY.feature_path(&[ColumnValue::Integer(13)]);
+    assert_eq!(path, "2c/87/kQ0=");
 }

@@ -43,6 +43,14 @@ impl Default for PathStructure {
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 impl PathStructure {
+    // kart uses this layout for datasets that have no path-structure.json
+    pub const KART_LEGACY: Self = Self {
+        scheme: PathScheme::MsgpackHash,
+        branches: 256,
+        levels: 2,
+        encoding: PathEncoding::Hex,
+    };
+
     pub fn for_schema(schema: &crate::schema::Schema) -> Self {
         let has_integer_key = schema
             .primary_key_columns()

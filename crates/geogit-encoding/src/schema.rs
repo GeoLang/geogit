@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::legend::Legend;
+
 /// Column data types supported by GeoGit (Kart-compatible).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,7 +21,7 @@ pub enum DataType {
 }
 
 /// A single column definition in a dataset schema.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Column {
     /// Stable UUID that persists across renames.
@@ -80,7 +82,15 @@ impl Schema {
             .collect()
     }
 
-    /// Get column IDs in order (used for legend generation).
+    pub fn legend(&self) -> Legend {
+        let ids = |columns: Vec<&Column>| columns.iter().map(|column| column.id).collect();
+        Legend {
+            primary_key_columns: ids(self.primary_key_columns()),
+            value_columns: ids(self.value_columns()),
+        }
+    }
+
+    /// Get column IDs in order.
     pub fn column_ids(&self) -> Vec<Uuid> {
         self.0.iter().map(|c| c.id).collect()
     }

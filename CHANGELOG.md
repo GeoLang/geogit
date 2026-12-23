@@ -6,6 +6,27 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-23: `ggt merge` merges each feature by attribute against the common
+  ancestor. Only different values for one attribute, an edit against a delete,
+  or one key inserted with different values conflict. Conflicts print the key,
+  the attribute and the three values.
+- 2026-12-23: Columns added on either side merge. A schema change that does not
+  merge is refused before anything changes.
+- 2026-12-23: `ggt resolve --ours` and `--theirs` settle only the attributes in
+  conflict and keep the other side's edits. They take the whole feature when one
+  side deleted it or both inserted its key. `--attribute NAME` resolves one
+  attribute.
+- 2026-12-23: `ggt pull` fetches and merges the same way as `ggt merge`, and no
+  longer follows `pull.rebase`.
+- 2026-12-23: `ggt merge` and `ggt pull` write only the changed features to the
+  working copy. Features in conflict are no longer on disk.
+- 2026-12-23: Legends have Kart's form and file name, so `ggt clone` opens Kart
+  repositories of V3 table datasets. Repositories written by earlier versions
+  need a new import.
+- 2026-12-23: Edits to a Kart dataset without `path-structure.json` keep its
+  older feature paths.
+- 2026-12-23: `ggt clone` excludes `*.gpkg`, so the working copy is not
+  committed to a repository without a `.gitignore`.
 - 2026-12-17: Feature files are in git's pack files and index, and no longer on
   disk. The layout inside git is unchanged. A conflicted feature is on disk
   until the merge ends. `ggt` converts an existing repository the first time it

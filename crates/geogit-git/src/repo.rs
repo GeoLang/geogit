@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -68,8 +69,18 @@ impl Repository {
     }
 
     fn git(&self, args: &[&str], stdin: &[u8]) -> Result<String> {
+        self.git_with_environment(&[], args, stdin)
+    }
+
+    fn git_with_environment(
+        &self,
+        environment: &[(&str, &OsStr)],
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<String> {
         let mut child = Command::new("git")
             .args(args)
+            .envs(environment.iter().copied())
             .current_dir(&self.workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -79,7 +90,9 @@ impl Repository {
         let mut child_stdin = child.stdin.take().context("git has no stdin")?;
         let (written, output) = std::thread::scope(|scope| {
             let writer = scope.spawn(move || child_stdin.write_all(stdin));
-            (writer.join(), child.wait_with_output())
+            // git stops reading its input while nobody reads its output
+            let output = child.wait_with_output();
+            (writer.join(), output)
         });
         let output = output.context("failed to read git output")?;
         if !output.status.success() {
@@ -247,9 +260,14 @@ impl Repository {
         }
     }
 
-    pub fn head_tree(&self, path: &str) -> Result<Option<String>> {
+    pub fn tree_at(&self, commit: &str, path: &str) -> Result<Option<String>> {
         let output = Command::new("git")
-            .args(["rev-parse", "--verify", "--quiet", &format!("HEAD:{path}")])
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{commit}:{path}"),
+            ])
             .current_dir(&self.workdir)
             .output()
             .context("failed to run git rev-parse")?;
@@ -349,6 +367,10 @@ impl Repository {
         }
         // git commit prints a line for every added file without this
         self.git(&["commit", "--quiet", "-m", message], b"")?;
+        self.head_summary()
+    }
+
+    fn head_summary(&self) -> Result<String> {
         let commit = self.git(&["log", "-1", "--format=[%h] %s"], b"")?;
         Ok(commit.trim().to_string())
     }
@@ -377,22 +399,25 @@ impl Repository {
         Ok(out.trim().to_string())
     }
 
-    /// Pull from a remote.
-    pub fn pull(&self, remote: &str, branch: Option<&str>) -> Result<String> {
-        let mut args = vec!["pull", remote];
-        if let Some(b) = branch {
-            args.push(b);
-        }
-        let output = Command::new("git")
-            .args(&args)
-            .current_dir(&self.workdir)
-            .output()
-            .context("failed to run git pull")?;
+    pub fn fetch(&self, remote: &str, branch: Option<&str>) -> Result<FetchedBranch> {
+        let mut args = vec!["fetch", remote];
+        args.extend(branch);
+        self.git(&args, b"")?;
 
-        if !output.status.success() {
-            bail!("pull failed: {}", String::from_utf8_lossy(&output.stderr));
+        let fetch_head = std::fs::read_to_string(self.git_dir()?.join("FETCH_HEAD"))
+            .context("failed to read FETCH_HEAD")?;
+        // git fetch writes "hash<tab>not-for-merge or nothing<tab>description" for each branch
+        let mut fetched = fetch_head.lines().filter_map(|line| {
+            let (commit, description) = line.split_once("\t\t")?;
+            Some(FetchedBranch {
+                commit: commit.to_string(),
+                description: description.to_string(),
+            })
+        });
+        match (fetched.next(), fetched.next()) {
+            (Some(branch), None) => Ok(branch),
+            _ => bail!("name the branch to pull, like `ggt pull {remote} <branch>`"),
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
     /// Clone a remote repository.
@@ -409,8 +434,13 @@ impl Repository {
         let repo = Self {
             workdir: dest.to_path_buf(),
         };
+        // repositories written by kart have no .gitignore for the working copy
+        let info_dir = repo.git_dir()?.join("info");
+        std::fs::create_dir_all(&info_dir).context("failed to create .git/info")?;
+        std::fs::write(info_dir.join("exclude"), "*.gpkg\n")
+            .context("failed to write .git/info/exclude")?;
         repo.keep_features_out_of_worktree()?;
-        if repo.head_tree("")?.is_some() {
+        if repo.tree_at("HEAD", "")?.is_some() {
             repo.git(&["checkout", "--quiet"], b"")?;
         }
         Ok(repo)
@@ -618,6 +648,14 @@ impl Repository {
     }
 
     pub fn read_files_at(&self, commit: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let names: Vec<String> = paths
+            .iter()
+            .map(|path| format!("{commit}:{path}"))
+            .collect();
+        self.read_objects(&names)
+    }
+
+    pub fn read_objects(&self, names: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
         // paths with spaces work because the default format reads the whole line as the object name
         let mut child = Command::new("git")
             .args(["cat-file", "--batch"])
@@ -628,10 +666,7 @@ impl Repository {
             .spawn()
             .context("failed to run git cat-file --batch")?;
 
-        let requests: String = paths
-            .iter()
-            .map(|path| format!("{commit}:{path}\n"))
-            .collect();
+        let requests: String = names.iter().map(|name| format!("{name}\n")).collect();
         let mut stdin = child.stdin.take().context("git cat-file has no stdin")?;
         let writer = std::thread::spawn(move || stdin.write_all(requests.as_bytes()));
         let output = child
@@ -650,14 +685,14 @@ impl Repository {
         }
 
         let mut remaining = output.stdout.as_slice();
-        let mut blobs = Vec::with_capacity(paths.len());
-        for path in paths {
+        let mut blobs = Vec::with_capacity(names.len());
+        for name in names {
             let header_end = remaining
                 .iter()
                 .position(|&byte| byte == b'\n')
-                .with_context(|| format!("git cat-file reply for {path} has no header"))?;
+                .with_context(|| format!("git cat-file reply for {name} has no header"))?;
             let header = std::str::from_utf8(&remaining[..header_end])
-                .with_context(|| format!("git cat-file header for {path} is not utf-8"))?;
+                .with_context(|| format!("git cat-file header for {name} is not utf-8"))?;
             remaining = &remaining[header_end + 1..];
             if header.ends_with(" missing") {
                 blobs.push(None);
@@ -667,9 +702,9 @@ impl Repository {
                 .rsplit(' ')
                 .next()
                 .and_then(|size| size.parse().ok())
-                .with_context(|| format!("unexpected git cat-file header for {path}: {header}"))?;
+                .with_context(|| format!("unexpected git cat-file header for {name}: {header}"))?;
             if remaining.len() < size + 1 {
-                bail!("git cat-file reply for {path} is shorter than {size} bytes");
+                bail!("git cat-file reply for {name} is shorter than {size} bytes");
             }
             blobs.push(Some(remaining[..size].to_vec()));
             remaining = &remaining[size + 1..];
@@ -735,34 +770,267 @@ impl Repository {
         Ok(())
     }
 
-    /// Merge a branch, returning the output.
-    pub fn merge(&self, branch: &str) -> Result<MergeResult> {
+    pub fn resolve_commit(&self, name: &str) -> Result<String> {
+        let commit = self
+            .git(
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &format!("{name}^{{commit}}"),
+                ],
+                b"",
+            )
+            .with_context(|| format!("{name} is not a branch or commit"))?;
+        Ok(commit.trim().to_string())
+    }
+
+    pub fn merge_bases(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
         let output = Command::new("git")
-            .args(["merge", branch])
+            .args(["merge-base", "--all", ours, theirs])
             .current_dir(&self.workdir)
             .output()
-            .context("failed to run git merge")?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-        if output.status.success() {
-            Ok(MergeResult {
-                success: true,
-                message: stdout,
-                conflicts: vec![],
-            })
-        } else if stdout.contains("CONFLICT") || stderr.contains("CONFLICT") {
-            // Parse conflicted files
-            let conflicts = self.list_conflicts()?;
-            Ok(MergeResult {
-                success: false,
-                message: format!("{stdout}{stderr}"),
-                conflicts,
-            })
-        } else {
-            bail!("merge failed: {stderr}");
+            .context("failed to run git merge-base")?;
+        match output.status.code() {
+            // git merge-base exits with 1 when the histories share no commit
+            Some(0 | 1) => Ok(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()),
+            _ => bail!(
+                "git merge-base failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
         }
+    }
+
+    pub fn fast_forward(&self, commit: &str) -> Result<String> {
+        let message = self.git(&["merge", "--ff-only", commit], b"")?;
+        Ok(message.trim().to_string())
+    }
+
+    pub fn changed_files(&self, old: &str, new: &str) -> Result<HashMap<String, ChangedFile>> {
+        let listing = self.git(
+            &["diff-tree", "-r", "-z", "--raw", "--no-renames", old, new],
+            b"",
+        )?;
+        // git diff-tree prints ":mode mode hash hash status", then the path
+        let mut fields = listing.split_terminator('\0');
+        let mut changes = HashMap::new();
+        while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+            let [_, _, old, new, _] = change.split(' ').collect::<Vec<_>>()[..] else {
+                bail!("unexpected git diff-tree entry: {change}");
+            };
+            let blob = |hash: &str| (!hash.bytes().all(|b| b == b'0')).then(|| hash.to_string());
+            changes.insert(
+                path.to_string(),
+                ChangedFile {
+                    old: blob(old),
+                    new: blob(new),
+                },
+            );
+        }
+        Ok(changes)
+    }
+
+    pub fn write_blobs(&self, contents: &[Vec<u8>]) -> Result<Vec<String>> {
+        let mut stream = Vec::new();
+        for (index, content) in contents.iter().enumerate() {
+            let mark = index + 1;
+            write!(stream, "blob\nmark :{mark}\ndata {}\n", content.len())?;
+            stream.extend_from_slice(content);
+            write!(stream, "\nget-mark :{mark}\n")?;
+        }
+        writeln!(stream, "done")?;
+        let hashes = self.git(&["fast-import", "--quiet", "--done"], &stream)?;
+        let hashes: Vec<String> = hashes.lines().map(str::to_string).collect();
+        if hashes.len() != contents.len() {
+            bail!(
+                "git fast-import wrote {} of {} blobs",
+                hashes.len(),
+                contents.len()
+            );
+        }
+        Ok(hashes)
+    }
+
+    fn null_hash(&self) -> Result<String> {
+        // sha256 repositories have longer hashes than sha1 ones
+        Ok("0".repeat(self.empty_tree()?.len()))
+    }
+
+    fn with_scratch_index<T>(
+        &self,
+        steps: impl FnOnce(&dyn Fn(&[&str], &[u8]) -> Result<String>) -> Result<T>,
+    ) -> Result<T> {
+        let index = self
+            .git_dir()?
+            .join(format!("geogit-index-{}", std::process::id()));
+        let result = steps(&|args, stdin| {
+            self.git_with_environment(&[("GIT_INDEX_FILE", index.as_os_str())], args, stdin)
+        });
+        match std::fs::remove_file(&index) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).context("failed to remove the scratch index")
+            }
+            _ => result,
+        }
+    }
+
+    pub fn tree_with_files(
+        &self,
+        tree: &str,
+        files: &[(String, Option<String>)],
+    ) -> Result<String> {
+        let null_hash = self.null_hash()?;
+        self.with_scratch_index(|git| {
+            git(&["read-tree", tree], b"")?;
+            git(&UPDATE_INDEX, index_info(&null_hash, files).as_bytes())?;
+            Ok(git(&["write-tree"], b"")?.trim().to_string())
+        })
+    }
+
+    pub fn merge_trees_keeping_ancestor(
+        &self,
+        ancestor: &str,
+        ours: &str,
+        theirs: &str,
+        merged_files: &[(String, Option<String>)],
+    ) -> Result<String> {
+        let null_hash = self.null_hash()?;
+        self.with_scratch_index(|git| {
+            let read_tree = ["read-tree", "-i", "-m", "--aggressive"];
+            git(&[&read_tree[..], &[ancestor, ours, theirs]].concat(), b"")?;
+            git(
+                &UPDATE_INDEX,
+                index_info(&null_hash, merged_files).as_bytes(),
+            )?;
+
+            let unmerged = git(&["ls-files", "--unmerged", "-z"], b"")?;
+            let mut removed = String::new();
+            let mut kept = String::new();
+            for entry in unmerged.split_terminator('\0') {
+                let (version, path) = entry
+                    .split_once('\t')
+                    .context("unexpected git ls-files entry")?;
+                removed.push_str(&index_info(&null_hash, &[(path.to_string(), None)]));
+                if let Some(ancestor) = version.strip_suffix(" 1") {
+                    kept.push_str(&format!("{ancestor} 0\t{path}\0"));
+                }
+            }
+            git(&UPDATE_INDEX, format!("{removed}{kept}").as_bytes())?;
+            Ok(git(&["write-tree"], b"")?.trim().to_string())
+        })
+    }
+
+    pub fn empty_tree(&self) -> Result<String> {
+        Ok(self.git(&["mktree"], b"")?.trim().to_string())
+    }
+
+    pub fn commit_virtual_ancestor(&self, tree: &str, parents: [&str; 2]) -> Result<String> {
+        let [first, second] = parents;
+        let commit = self.git(
+            &[
+                "-c",
+                "user.name=ggt",
+                "-c",
+                "user.email=ggt",
+                "commit-tree",
+                "--no-gpg-sign",
+                "-p",
+                first,
+                "-p",
+                second,
+                "-m",
+                "merged common ancestors",
+                tree,
+            ],
+            b"",
+        )?;
+        Ok(commit.trim().to_string())
+    }
+
+    pub fn merge_tree_into_worktree(
+        &self,
+        ancestor_tree: &str,
+        theirs_tree: &str,
+        theirs_name: &str,
+    ) -> Result<()> {
+        let output = Command::new("git")
+            // renames are off because git otherwise moves an edit to another feature with equal values
+            .args(["merge-recursive", "--no-renames", ancestor_tree, "--"])
+            .args(["HEAD", theirs_tree])
+            // git merge-recursive writes this name into conflict markers
+            .env(format!("GITHEAD_{theirs_tree}"), theirs_name)
+            .current_dir(&self.workdir)
+            .output()
+            .context("failed to run git merge-recursive")?;
+        match output.status.code() {
+            // git merge-recursive exits with 1 when files are left in conflict
+            Some(0 | 1) => Ok(()),
+            _ => bail!("merge failed: {}", String::from_utf8_lossy(&output.stderr)),
+        }
+    }
+
+    pub fn start_merge(&self, theirs: &str, message: &str) -> Result<()> {
+        let git_dir = self.git_dir()?;
+        std::fs::write(git_dir.join("MERGE_MSG"), format!("{message}\n"))
+            .context("failed to write MERGE_MSG")?;
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{theirs}\n"))
+            .context("failed to write MERGE_HEAD")
+    }
+
+    pub fn commit_merge(&self) -> Result<String> {
+        // git lists the conflicts as comments in the message of a merge it started
+        self.git(&["commit", "--quiet", "--no-edit", "--cleanup=strip"], b"")?;
+        self.head_summary()
+    }
+
+    pub fn unmerged_files(&self) -> Result<BTreeMap<String, UnmergedFile>> {
+        let listing = self.git(&["ls-files", "--unmerged", "-z"], b"")?;
+        let mut files: BTreeMap<String, UnmergedFile> = BTreeMap::new();
+        for entry in listing.split_terminator('\0') {
+            // git ls-files prints "mode hash stage", a tab, then the path
+            let (version, path) = entry
+                .split_once('\t')
+                .context("unexpected git ls-files entry")?;
+            let [_, blob, stage] = version.split(' ').collect::<Vec<_>>()[..] else {
+                bail!("unexpected git ls-files entry: {entry}");
+            };
+            let file = files.entry(path.to_string()).or_default();
+            let blob = Some(blob.to_string());
+            match stage {
+                "1" => file.ancestor = blob,
+                "2" => file.ours = blob,
+                "3" => file.theirs = blob,
+                _ => bail!("unexpected git ls-files entry: {entry}"),
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn stage_blobs(&self, files: &[(String, Option<String>)]) -> Result<()> {
+        self.git(
+            &UPDATE_INDEX,
+            index_info(&self.null_hash()?, files).as_bytes(),
+        )?;
+        self.remove_features_from_worktree()
+    }
+
+    pub fn stage_unmerged(&self, files: &[(String, UnmergedFile)]) -> Result<()> {
+        let null_hash = self.null_hash()?;
+        let mut entries = String::new();
+        for (path, file) in files {
+            entries.push_str(&index_info(&null_hash, &[(path.clone(), None)]));
+            for (stage, blob) in [(1, &file.ancestor), (2, &file.ours), (3, &file.theirs)] {
+                if let Some(blob) = blob {
+                    entries.push_str(&format!("100644 {blob} {stage}\t{path}\0"));
+                }
+            }
+        }
+        self.git(&UPDATE_INDEX, entries.as_bytes())?;
+        Ok(())
     }
 
     /// List files with merge conflicts.
@@ -782,19 +1050,14 @@ impl Repository {
     }
 
     pub fn take_conflict_version(&self, paths: &[String], version: ConflictVersion) -> Result<()> {
-        // ls-files prints "mode hash stage<tab>path" for each version git has
-        let unmerged = self.git(&["ls-files", "--unmerged", "-z"], b"")?;
+        let unmerged = self.unmerged_files()?;
+        let (present, deleted): (Vec<&str>, Vec<&str>) =
+            paths.iter().map(String::as_str).partition(|path| {
+                unmerged
+                    .get(*path)
+                    .is_some_and(|file| file.version(version).is_some())
+            });
         let stage = version as u8;
-        let paths_with_version: HashSet<&str> = unmerged
-            .split('\0')
-            .filter_map(|entry| entry.split_once('\t'))
-            .filter(|(version, _)| version.ends_with(&format!(" {stage}")))
-            .map(|(_, path)| path)
-            .collect();
-        let (present, deleted): (Vec<&str>, Vec<&str>) = paths
-            .iter()
-            .map(String::as_str)
-            .partition(|path| paths_with_version.contains(path));
 
         self.git(
             &[
@@ -919,6 +1182,26 @@ const SPARSE_CHECKOUT_FILE: &str = "info/sparse-checkout";
 const FEATURES_PATTERN: &str = "!/**/.table-dataset/feature/";
 const STAGED_REF: &str = "refs/geogit/staged";
 
+// feature paths are base64, and git folds their case on windows and macos
+const UPDATE_INDEX: [&str; 5] = [
+    "-c",
+    "core.ignorecase=false",
+    "update-index",
+    "-z",
+    "--index-info",
+];
+
+fn index_info(null_hash: &str, files: &[(String, Option<String>)]) -> String {
+    files
+        .iter()
+        .map(|(path, blob)| match blob {
+            Some(blob) => format!("100644 {blob} 0\t{path}\0"),
+            // git update-index removes every version of a path that has mode zero
+            None => format!("0 {null_hash} 0\t{path}\0"),
+        })
+        .collect()
+}
+
 fn write_fast_import_stream(
     mut stream: impl Write,
     base_tree: &str,
@@ -961,12 +1244,33 @@ pub enum ConflictVersion {
     Theirs = 3,
 }
 
-/// Result of a merge operation.
+#[derive(Debug, Clone, Default)]
+pub struct UnmergedFile {
+    pub ancestor: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+}
+
+impl UnmergedFile {
+    pub fn version(&self, version: ConflictVersion) -> Option<&String> {
+        match version {
+            ConflictVersion::Ancestor => self.ancestor.as_ref(),
+            ConflictVersion::Ours => self.ours.as_ref(),
+            ConflictVersion::Theirs => self.theirs.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct MergeResult {
-    pub success: bool,
-    pub message: String,
-    pub conflicts: Vec<String>,
+pub struct ChangedFile {
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchedBranch {
+    pub commit: String,
+    pub description: String,
 }
 
 /// A log entry.

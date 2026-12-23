@@ -3,6 +3,13 @@
 //! Tests exercise the binary via `std::process::Command` to verify end-to-end behavior.
 //! Each test creates a temporary directory, initializes a repo, and runs CLI commands.
 
+#[path = "integration/feature_merge.rs"]
+mod feature_merge;
+// windows has no colon in file names, and kart names a crs file EPSG:4326.wkt
+#[cfg(not(windows))]
+#[path = "integration/kart_repository.rs"]
+mod kart_repository;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

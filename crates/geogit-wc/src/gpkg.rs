@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
+use rusqlite::types::Value;
 
 use geogit_core::dataset::DatasetMeta;
 use geogit_core::diff::FeatureDelta;
 use geogit_encoding::crs;
 use geogit_encoding::geometry::gpkg_geometry_with_srs_id;
-use geogit_encoding::schema::{Column, DataType};
+use geogit_encoding::schema::{Column, DataType, Schema};
 use geogit_encoding::value::ColumnValue;
 
 use crate::tracking::ChangeTracker;
@@ -139,12 +140,67 @@ impl GeoPackageWorkingCopy {
 
     pub fn reserve_keys_up_to(&self, dataset_path: &str, key: i64) -> Result<()> {
         let table_name = table_name(dataset_path);
+        let reserved: Option<i64> = self.conn.query_row(
+            "SELECT max(seq) FROM sqlite_sequence WHERE name = ?1",
+            [&table_name],
+            |row| row.get(0),
+        )?;
         self.conn
             .execute("DELETE FROM sqlite_sequence WHERE name = ?1", [&table_name])?;
         self.conn.execute(
             "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
-            rusqlite::params![table_name, key],
+            rusqlite::params![
+                table_name,
+                reserved.map_or(key, |reserved| reserved.max(key))
+            ],
         )?;
+        Ok(())
+    }
+
+    pub fn can_replace_features(&self, dataset_path: &str, schema: &Schema) -> Result<bool> {
+        let table_name = table_name(dataset_path);
+        // triggers of a geopackage spatial index call functions that only qgis and gdal define
+        let index_triggers: i64 = self.conn.query_row(
+            "SELECT count(*) FROM sqlite_master
+             WHERE type = 'trigger' AND tbl_name = ?1 AND name LIKE 'rtree%'",
+            [&table_name],
+            |row| row.get(0),
+        )?;
+        let columns: Vec<String> = self
+            .conn
+            .prepare("SELECT name FROM pragma_table_info(?1)")?
+            .query_map([&table_name], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let has_schema_columns = columns
+            .iter()
+            .eq(schema.0.iter().map(|column| &column.name));
+        Ok(index_triggers == 0 && has_schema_columns)
+    }
+
+    pub fn replace_features(
+        &mut self,
+        dataset_path: &str,
+        meta: &DatasetMeta,
+        replaced_keys: &[Vec<ColumnValue>],
+        features: &[(Vec<ColumnValue>, HashMap<String, ColumnValue>)],
+    ) -> Result<()> {
+        let table_name = table_name(dataset_path);
+        let (pk_column, _) = self.pk_column(&table_name)?;
+        let transaction = self.conn.transaction()?;
+        {
+            let mut delete = transaction.prepare(&format!(
+                "DELETE FROM \"{table_name}\" WHERE \"{pk_column}\" = ?1"
+            ))?;
+            for key in replaced_keys {
+                let [key] = &key[..] else {
+                    bail!("{dataset_path} needs a primary key of one column");
+                };
+                delete.execute([sql_value(key)])?;
+            }
+        }
+        insert_features(&transaction, &table_name, meta, features)?;
+        self.tracker.clear(&transaction, &table_name)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -256,6 +312,62 @@ pub fn read_sqlite_value(row: &rusqlite::Row, idx: usize) -> rusqlite::Result<Co
     })
 }
 
+fn sql_value(value: &ColumnValue) -> Value {
+    match value {
+        ColumnValue::Null => Value::Null,
+        ColumnValue::Bool(v) => Value::Integer(i64::from(*v)),
+        ColumnValue::Integer(v) => Value::Integer(*v),
+        ColumnValue::Float(v) => Value::Real(*v),
+        ColumnValue::Text(v) => Value::Text(v.clone()),
+        ColumnValue::Blob(v) | ColumnValue::Geometry(v) => Value::Blob(v.clone()),
+    }
+}
+
+fn insert_features(
+    conn: &Connection,
+    table_name: &str,
+    meta: &DatasetMeta,
+    features: &[(Vec<ColumnValue>, HashMap<String, ColumnValue>)],
+) -> Result<()> {
+    let columns = &meta.schema.0;
+    let col_names: Vec<String> = columns.iter().map(|c| format!("\"{}\"", c.name)).collect();
+    let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
+    let mut stmt = conn.prepare(&format!(
+        "INSERT OR REPLACE INTO \"{}\" ({}) VALUES ({})",
+        table_name,
+        col_names.join(", "),
+        placeholders.join(", ")
+    ))?;
+    let srs_ids: Vec<Option<i32>> = columns
+        .iter()
+        .map(|column| {
+            (column.data_type == DataType::Geometry)
+                .then(|| column_srs_id(column, &meta.crs_definitions))
+        })
+        .collect();
+
+    for (_pk, values) in features {
+        let row = columns
+            .iter()
+            .zip(&srs_ids)
+            .map(|(column, srs_id)| {
+                Ok(match (values.get(&column.name), srs_id) {
+                    (None, _) => Value::Null,
+                    (Some(ColumnValue::Blob(v) | ColumnValue::Geometry(v)), Some(srs_id)) => {
+                        Value::Blob(
+                            gpkg_geometry_with_srs_id(v, *srs_id)
+                                .context("stamp the working copy srs id into a geometry")?,
+                        )
+                    }
+                    (Some(value), _) => sql_value(value),
+                })
+            })
+            .collect::<Result<Vec<Value>>>()?;
+        stmt.execute(rusqlite::params_from_iter(row))?;
+    }
+    Ok(())
+}
+
 impl WorkingCopy for GeoPackageWorkingCopy {
     fn checkout(
         &mut self,
@@ -362,55 +474,8 @@ impl WorkingCopy for GeoPackageWorkingCopy {
 
         // Insert features
         if !features.is_empty() {
-            let col_names: Vec<String> = meta
-                .schema
-                .0
-                .iter()
-                .map(|c| format!("\"{}\"", c.name))
-                .collect();
-            let placeholders: Vec<String> =
-                (1..=col_names.len()).map(|i| format!("?{i}")).collect();
-            let insert_sql = format!(
-                "INSERT OR REPLACE INTO \"{}\" ({}) VALUES ({})",
-                table_name,
-                col_names.join(", "),
-                placeholders.join(", ")
-            );
-
             let tx = self.conn.transaction()?;
-            {
-                let mut stmt = tx.prepare(&insert_sql)?;
-                for (_pk, values) in features {
-                    let params: Vec<Box<dyn rusqlite::types::ToSql>> = meta
-                        .schema
-                        .0
-                        .iter()
-                        .map(|col| -> Result<Box<dyn rusqlite::types::ToSql>> {
-                            Ok(match values.get(&col.name) {
-                                Some(ColumnValue::Null) | None => Box::new(rusqlite::types::Null),
-                                Some(ColumnValue::Bool(v)) => Box::new(*v),
-                                Some(ColumnValue::Integer(v)) => Box::new(*v),
-                                Some(ColumnValue::Float(v)) => Box::new(*v),
-                                Some(ColumnValue::Text(v)) => Box::new(v.clone()),
-                                Some(ColumnValue::Blob(v)) | Some(ColumnValue::Geometry(v)) => {
-                                    match geometry_srs_id {
-                                        Some(srs_id) if col.data_type == DataType::Geometry => {
-                                            Box::new(gpkg_geometry_with_srs_id(v, srs_id).context(
-                                                "stamp the working copy srs id into a geometry",
-                                            )?)
-                                        }
-                                        _ => Box::new(v.clone()),
-                                    }
-                                }
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-
-                    let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-                        params.iter().map(|p| p.as_ref()).collect();
-                    stmt.execute(param_refs.as_slice())?;
-                }
-            }
+            insert_features(&tx, &table_name, meta, features)?;
             tx.commit()?;
         }
 

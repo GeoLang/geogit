@@ -58,7 +58,7 @@
 <h3>MessagePack Storage</h3>
 <ul>
 <li>MessagePack-encoded features</li>
-<li>Layout modelled on Kart's dataset v3. Feature blobs from Kart's test repositories decode and re-encode byte for byte, no command has been run against a whole Kart repository</li>
+<li>Layout modelled on Kart's dataset v3. <code>ggt clone</code> reads Kart repositories of V3 table datasets, checked on three of Kart's test repositories</li>
 <li>Geometry is stored in MessagePack extension 71 with srs id 0, as Kart writes it</li>
 <li>A GeoPackage import names <code>meta/crs/EPSG:&lt;n&gt;.wkt</code> after the source table's own srs id, where Kart takes the code from the WKT</li>
 <li>.table-dataset tree structure</li>
@@ -72,7 +72,7 @@
 <li>SQLite working copy you can edit outside GeoGit</li>
 <li>SQL trigger-based change tracking</li>
 <li>Automatic sync on commit</li>
-<li>Rebuilt on switch, merge, pull, reset and restore</li>
+<li>Rebuilt on switch, reset and restore, and updated with the changed features on merge and pull</li>
 <li>Partial GeoPackage metadata tables (not a conformant GeoPackage)</li>
 </ul>
 </div>
@@ -81,8 +81,8 @@
 <ul>
 <li><code>ggt push</code> / <code>pull</code> to remotes</li>
 <li><code>ggt clone</code> remote repositories</li>
-<li><code>ggt merge</code> runs plain <code>git merge</code>, so two edits to one feature conflict as opaque MessagePack blobs</li>
-<li><code>ggt resolve --theirs/--ours</code></li>
+<li><code>ggt merge</code> merges each feature by attribute, so only different values for one attribute, or an edit and a delete, conflict</li>
+<li><code>ggt resolve --theirs/--ours</code>, for every attribute in conflict or one <code>--attribute</code></li>
 <li><code>ggt remote add/remove/ls</code></li>
 </ul>
 </div>
@@ -182,15 +182,15 @@ ggt push origin master</pre>
 <tr><td><code>ggt show [commit]</code></td><td>Display commit details</td></tr>
 <tr><td><code>ggt branch [name] [-d]</code></td><td>List/create/delete branches</td></tr>
 <tr><td><code>ggt switch &lt;branch&gt; [-c]</code></td><td>Switch branches</td></tr>
-<tr><td><code>ggt merge &lt;branch&gt;</code>, <code>ggt merge --continue|--abort</code></td><td>Merge a branch with plain <code>git merge</code>, then finish or drop a conflicted merge. Feature-aware three-way merge is not implemented</td></tr>
+<tr><td><code>ggt merge &lt;branch&gt;</code>, <code>ggt merge --continue|--abort</code></td><td>Merge a branch feature by feature, one attribute at a time, then finish or drop a conflicted merge</td></tr>
 <tr><td><code>ggt push [remote] [branch]</code></td><td>Push to a remote</td></tr>
-<tr><td><code>ggt pull [remote] [branch]</code></td><td>Pull from a remote</td></tr>
+<tr><td><code>ggt pull [remote] [branch]</code></td><td>Fetch from a remote and merge like <code>ggt merge</code></td></tr>
 <tr><td><code>ggt remote add|remove|ls</code></td><td>Manage remotes</td></tr>
 <tr><td><code>ggt reset [target]</code></td><td>Reset working copy to commit and discard uncommitted edits</td></tr>
 <tr><td><code>ggt restore &lt;datasets&gt;</code></td><td>Restore datasets from a commit</td></tr>
 <tr><td><code>ggt checkout [datasets]</code></td><td>Checkout tree to working copy</td></tr>
-<tr><td><code>ggt conflicts [ls|abort]</code></td><td>View/manage merge conflicts</td></tr>
-<tr><td><code>ggt resolve [path] [--with strategy] [--ours] [--theirs] [--with-file file]</code></td><td>Resolve conflicts with ours, theirs, ancestor or delete, all of them when no path is given. <code>--with-file</code> stores one GeoJSON feature as the resolved feature</td></tr>
+<tr><td><code>ggt conflicts [ls|abort]</code></td><td>List merge conflicts with the ancestor, our and their values, or abort the merge</td></tr>
+<tr><td><code>ggt resolve [path] [--with strategy] [--ours] [--theirs] [--attribute name] [--with-file file]</code></td><td>Resolve conflicts with ours, theirs, ancestor or delete, all of them when no path is given. Ours and theirs keep the other side's edits that do not conflict. <code>--attribute</code> resolves one attribute. <code>--with-file</code> stores one GeoJSON feature as the resolved feature</td></tr>
 <tr><td><code>ggt export &lt;ds&gt; &lt;path&gt; [--ref ref]</code></td><td>Export to GPKG/GeoJSON/CSV, from <code>ref</code> with its schema and CRS when given, or print the format names with <code>--list-formats</code></td></tr>
 <tr><td><code>ggt data ls|info|schema</code></td><td>Inspect datasets</td></tr>
 <tr><td><code>ggt files add|ls|rm</code></td><td>Manage versioned files</td></tr>
@@ -226,6 +226,7 @@ ggt push origin master</pre>
 <li>DatasetMeta: title, description, schema, path structure, CRS definitions</li>
 <li>FeatureDelta: Insert/Delete/Update with old/new values</li>
 <li>DiffResult with summary statistics</li>
+<li>Three-way merge of schemas and feature attributes</li>
 </ul>
 </div>
 <div class="card">
@@ -234,7 +235,7 @@ ggt push origin master</pre>
 <li>Repository: init, open, commit, push, pull, clone</li>
 <li>TreeBuilder: write .table-dataset structures</li>
 <li>Branch operations (create/delete/switch)</li>
-<li>Merge via <code>git merge</code>, conflicts reported per blob</li>
+<li>Tree merges and unmerged index entries for the feature merge</li>
 <li>Diff (tree-to-tree and working directory)</li>
 </ul>
 </div>
@@ -279,13 +280,13 @@ ggt push origin master</pre>
 <tr><th>Feature</th><th>GeoGit</th></tr>
 </thead>
 <tbody>
-<tr><td>Storage format</td><td>Modelled on Kart's dataset v3, whole-repository interoperability untested</td></tr>
+<tr><td>Storage format</td><td>Modelled on Kart's dataset v3, reads Kart's V3 table datasets</td></tr>
 <tr><td>GeoPackage working copy</td><td>Yes</td></tr>
 <tr><td>PostGIS working copy</td><td>Not implemented</td></tr>
 <tr><td>Push and pull</td><td>Yes, through Git</td></tr>
 <tr><td>Feature-level diff</td><td>Working copy only</td></tr>
-<tr><td>Feature-aware merge</td><td>Not implemented, <code>git merge</code> on whole blobs</td></tr>
-<tr><td>Schema evolution</td><td>Not implemented</td></tr>
+<tr><td>Feature-aware merge</td><td>Yes, by attribute</td></tr>
+<tr><td>Schema evolution</td><td>Through <code>ggt import --replace</code>, not from the working copy</td></tr>
 <tr><td>Spatial filter</td><td>Working copy only, bbox in the dataset's CRS</td></tr>
 <tr><td>File datasets</td><td>Yes</td></tr>
 <tr><td>XML metadata</td><td>Yes</td></tr>

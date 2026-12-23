@@ -1,3 +1,5 @@
+mod merge;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +18,7 @@ use geogit_git::tree::TreeBuilder;
 use geogit_git::{ConflictVersion, FEATURE_DIR, INDEX, Repository};
 use geogit_wc::gpkg::{GeoPackageWorkingCopy, read_sqlite_value, table_name};
 use geogit_wc::traits::WorkingCopy;
+use merge::MergeOutcome;
 
 /// A feature row: primary key values + column name-value map.
 type FeatureRow = (Vec<ColumnValue>, HashMap<String, ColumnValue>);
@@ -165,18 +168,21 @@ enum Command {
     },
     /// Resolve merge conflicts
     Resolve {
-        /// Conflict path (e.g. layer:feature:123)
+        /// Conflict path, as `ggt conflicts` prints it, or a dataset
         conflict: Option<String>,
-        /// Resolution: ours, theirs, ancestor, delete, workingcopy
+        /// Resolution: ours, theirs, ancestor, delete, workingcopy. ancestor and workingcopy take the whole feature
         #[arg(long = "with")]
         with_strategy: Option<String>,
         /// GeoJSON file with resolution
         #[arg(long = "with-file")]
         with_file: Option<PathBuf>,
-        /// Accept theirs for all
+        /// Resolve only this attribute, and leave the other conflicts
+        #[arg(long, conflicts_with = "with_file")]
+        attribute: Option<String>,
+        /// Accept their value for each attribute in conflict, and keep our other edits. Takes their whole feature when a side deleted it or both inserted it
         #[arg(long)]
         theirs: bool,
-        /// Accept ours for all
+        /// Accept our value for each attribute in conflict, and keep their other edits. Takes our whole feature when a side deleted it or both inserted it
         #[arg(long)]
         ours: bool,
     },
@@ -457,12 +463,14 @@ fn main() -> Result<()> {
             conflict,
             with_strategy,
             with_file,
+            attribute,
             theirs,
             ours,
         } => cmd_resolve(
             conflict.as_deref(),
             with_strategy.as_deref(),
             with_file.as_deref(),
+            attribute.as_deref(),
             theirs,
             ours,
         ),
@@ -818,13 +826,20 @@ fn load_features_at(
     decode_features(repo, reference, &paths, &legends, &meta.schema)
 }
 
+fn feature_key(file_name: &str) -> Result<Vec<ColumnValue>> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE};
+    let key = URL_SAFE
+        .decode(file_name)
+        .with_context(|| format!("{file_name} is not a feature file name"))?;
+    rmp_serde::from_slice(&key).with_context(|| format!("{file_name} is not a feature file name"))
+}
+
 fn decode_feature_file(
     file_name: &str,
     data: &[u8],
     legends: &HashMap<String, Legend>,
     schema: &Schema,
 ) -> Result<Option<FeatureRow>> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE};
     let pk_cols: Vec<&Column> = schema
         .0
         .iter()
@@ -836,18 +851,13 @@ fn decode_feature_file(
     };
     let mut values = legend.decode_values(&feature.values, schema);
     // Decode PK from filename (base64-encoded msgpack)
-    let pk: Vec<ColumnValue> = if let Ok(pk_bytes) = URL_SAFE.decode(file_name.as_bytes()) {
-        if let Ok(pk_vals) = rmp_serde::from_slice::<Vec<ColumnValue>>(&pk_bytes) {
-            // Add PK values to the values map
-            for (i, col) in pk_cols.iter().enumerate() {
-                if i < pk_vals.len() {
-                    values.insert(col.name.clone(), pk_vals[i].clone());
-                }
+    let pk = if let Ok(pk_vals) = feature_key(file_name) {
+        for (i, col) in pk_cols.iter().enumerate() {
+            if i < pk_vals.len() {
+                values.insert(col.name.clone(), pk_vals[i].clone());
             }
-            pk_vals
-        } else {
-            vec![ColumnValue::Null; pk_cols.len()]
         }
+        pk_vals
     } else {
         vec![ColumnValue::Null; pk_cols.len()]
     };
@@ -868,7 +878,7 @@ fn working_copy_datasets(root: &Path, wc: &GeoPackageWorkingCopy) -> Result<Vec<
 }
 
 fn dataset_tree_at_head(root: &Path, ds: &str) -> Result<Option<String>> {
-    Repository::open(root)?.head_tree(&format!("{ds}/.table-dataset"))
+    Repository::open(root)?.tree_at("HEAD", &format!("{ds}/.table-dataset"))
 }
 
 fn datasets_with_edits(root: &Path, wc_gpkg: &Path) -> Result<Vec<String>> {
@@ -895,6 +905,27 @@ fn refuse_to_discard_edits(edited: &[String]) -> Result<()> {
     );
 }
 
+fn largest_integer_key(features: &[FeatureRow]) -> Option<i64> {
+    features
+        .iter()
+        .filter_map(|(pk, _)| match pk[..] {
+            [ColumnValue::Integer(key)] => Some(key),
+            _ => None,
+        })
+        .max()
+}
+
+fn retain_features_in_spatial_filter(
+    root: &Path,
+    schema: &Schema,
+    features: &mut Vec<FeatureRow>,
+) -> Result<()> {
+    if let Some(bbox) = load_spatial_filter(root)? {
+        features.retain(|(_pk, values)| feature_in_bbox(values, schema, &bbox));
+    }
+    Ok(())
+}
+
 fn write_dataset_to_working_copy(
     root: &Path,
     wc: &mut GeoPackageWorkingCopy,
@@ -914,16 +945,8 @@ fn write_dataset_to_working_copy(
         );
     }
 
-    let largest_key = features
-        .iter()
-        .filter_map(|(pk, _)| match pk[..] {
-            [ColumnValue::Integer(key)] => Some(key),
-            _ => None,
-        })
-        .max();
-    if let Some(bbox) = load_spatial_filter(root)? {
-        features.retain(|(_pk, values)| feature_in_bbox(values, &meta.schema, &bbox));
-    }
+    let largest_key = largest_integer_key(&features);
+    retain_features_in_spatial_filter(root, &meta.schema, &mut features)?;
     wc.reset(ds, meta, &features)?;
     if let Some(largest_key) = largest_key {
         wc.reserve_keys_up_to(ds, largest_key)?;
@@ -944,6 +967,65 @@ fn refresh_working_copy(root: &Path, wc_gpkg: &Path) -> Result<()> {
         let meta = load_dataset_meta(root, ds)?;
         let features = load_features_from_index(root, ds, &meta)?;
         write_dataset_to_working_copy(root, &mut wc, ds, &meta, features)?;
+    }
+    Ok(())
+}
+
+fn update_working_copy(root: &Path, wc_gpkg: &Path, old_commit: &str) -> Result<()> {
+    let repo = Repository::open(root)?;
+    let changes = repo.changed_files(old_commit, "HEAD")?;
+    let dataset_was_deleted = changes
+        .iter()
+        .any(|(path, change)| path.ends_with(SCHEMA_FILE) && change.new.is_none());
+    if dataset_was_deleted {
+        return refresh_working_copy(root, wc_gpkg);
+    }
+
+    let mut datasets = Vec::new();
+    find_datasets(root, "", &mut datasets);
+    let mut wc = GeoPackageWorkingCopy::open(wc_gpkg)?;
+    let tables = wc.list_tables()?;
+    for ds in &datasets {
+        let meta = load_dataset_meta(root, ds)?;
+        let dataset_dir = format!("{ds}/.table-dataset");
+        let meta_dir = format!("{dataset_dir}/meta/");
+        let legend_dir = format!("{ds}/{LEGEND_DIR}/");
+        let has_new_meta = changes
+            .keys()
+            .any(|path| path.starts_with(&meta_dir) && !path.starts_with(&legend_dir));
+        let old_tree = repo.tree_at(old_commit, &dataset_dir)?;
+        let can_replace_features = tables.contains(&table_name(ds))
+            && !has_new_meta
+            && wc.is_based_on(ds, old_tree.as_deref())?
+            && wc.can_replace_features(ds, &meta.schema)?;
+        if !can_replace_features {
+            let features = load_features_from_index(root, ds, &meta)?;
+            write_dataset_to_working_copy(root, &mut wc, ds, &meta, features)?;
+            continue;
+        }
+
+        let feature_dir = format!("{ds}/{FEATURE_DIR}/");
+        let mut replaced_keys = Vec::new();
+        let mut written_paths = Vec::new();
+        for (path, change) in &changes {
+            let Some(feature_path) = path.strip_prefix(&feature_dir) else {
+                continue;
+            };
+            let file_name = feature_path.rsplit('/').next().unwrap_or(feature_path);
+            replaced_keys.push(feature_key(file_name)?);
+            if change.new.is_some() {
+                written_paths.push(path.clone());
+            }
+        }
+        let legends = load_legends(&root.join(ds).join(LEGEND_DIR))?;
+        let mut features = decode_features(&repo, "HEAD", &written_paths, &legends, &meta.schema)?;
+        let largest_key = largest_integer_key(&features);
+        retain_features_in_spatial_filter(root, &meta.schema, &mut features)?;
+        wc.replace_features(ds, &meta, &replaced_keys, &features)?;
+        if let Some(largest_key) = largest_key {
+            wc.reserve_keys_up_to(ds, largest_key)?;
+        }
+        wc.set_base_tree(ds, dataset_tree_at_head(root, ds)?.as_deref())?;
     }
     Ok(())
 }
@@ -1000,7 +1082,7 @@ fn load_dataset_meta(root: &Path, ds: &str) -> Result<DatasetMeta> {
             meta_dir.join("path-structure.json"),
         )?)?
     } else {
-        PathStructure::default()
+        PathStructure::KART_LEGACY
     };
     Ok(DatasetMeta {
         title: title.trim().to_string(),
@@ -1020,6 +1102,8 @@ fn tracked_pk_text(pk: &[ColumnValue]) -> String {
 }
 
 const LEGEND_DIR: &str = ".table-dataset/meta/legend";
+const SCHEMA_FILE: &str = ".table-dataset/meta/schema.json";
+const PATH_STRUCTURE_FILE: &str = ".table-dataset/meta/path-structure.json";
 
 fn sync_wc_to_tree(root: &Path, wc: &GeoPackageWorkingCopy, filters: &[String]) -> Result<()> {
     let repo = Repository::open(root)?;
@@ -1054,21 +1138,14 @@ fn sync_wc_to_tree(root: &Path, wc: &GeoPackageWorkingCopy, filters: &[String]) 
         }
         let schema_json = std::fs::read_to_string(&schema_path)?;
         let schema: Schema = serde_json::from_str(&schema_json)?;
-        let non_pk_ids: Vec<uuid::Uuid> = schema
-            .0
-            .iter()
-            .filter(|c| c.primary_key_index.is_none())
-            .map(|c| c.id)
-            .collect();
-        let legend = Legend::new(non_pk_ids);
-        let legend_hash = legend.hash();
+        let legend_hash = schema.legend().hash();
         let ps_path = root
             .join(ds)
             .join(".table-dataset/meta/path-structure.json");
         let ps: PathStructure = if ps_path.exists() {
             serde_json::from_str(&std::fs::read_to_string(&ps_path)?)?
         } else {
-            PathStructure::default()
+            PathStructure::KART_LEGACY
         };
         let feature_path =
             |pk: &[ColumnValue]| format!("{ds}/{FEATURE_DIR}/{}", ps.feature_path(pk));
@@ -1477,14 +1554,7 @@ fn import_gpkg(gpkg_path: &Path, dataset_name: Option<&str>, replace: bool) -> R
         let mut feat_stmt = conn.prepare(&select_sql)?;
         let mut features = Vec::new();
         let mut wc_features = Vec::new();
-        let non_pk_ids: Vec<uuid::Uuid> = schema
-            .0
-            .iter()
-            .filter(|c| c.primary_key_index.is_none())
-            .map(|c| c.id)
-            .collect();
-        let legend = Legend::new(non_pk_ids);
-        let legend_hash = legend.hash();
+        let legend_hash = schema.legend().hash();
 
         let mut rows = feat_stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -1778,14 +1848,7 @@ fn import_shapefile(shp_path: &Path, dataset_name: Option<&str>, replace: bool) 
         crs_definitions,
     };
 
-    let non_pk_ids: Vec<uuid::Uuid> = schema
-        .0
-        .iter()
-        .filter(|c| c.primary_key_index.is_none())
-        .map(|c| c.id)
-        .collect();
-    let legend = Legend::new(non_pk_ids);
-    let legend_hash = legend.hash();
+    let legend_hash = schema.legend().hash();
 
     let mut features = Vec::new();
     let mut wc_features = Vec::new();
@@ -2121,14 +2184,7 @@ fn import_postgis(conn_str: &str, dataset_name: Option<&str>, replace: bool) -> 
                 crs_definitions,
             };
 
-            let non_pk_ids: Vec<uuid::Uuid> = schema
-                .0
-                .iter()
-                .filter(|c| c.primary_key_index.is_none())
-                .map(|c| c.id)
-                .collect();
-            let legend = Legend::new(non_pk_ids);
-            let legend_hash = legend.hash();
+            let legend_hash = schema.legend().hash();
 
             let select_list: Vec<String> = schema
                 .0
@@ -2228,6 +2284,10 @@ fn cmd_status() -> Result<()> {
     println!("On branch {branch}");
     if repo.merge_in_progress()? {
         println!("  (merge in progress — resolve conflicts then `ggt merge --continue`)");
+        println!(
+            "  {} conflict(s) left, `ggt conflicts` lists them",
+            repo.list_conflicts()?.len()
+        );
     }
     let wc_gpkg = wc_path(&root)?;
     if wc_gpkg.exists() {
@@ -2537,10 +2597,10 @@ fn cmd_merge(branch: Option<&str>, abort: bool, cont: bool) -> Result<()> {
                 edited.join(", ")
             );
         }
-        let result = repo.commit("Merge commit")?;
-        println!("{result}");
+        let old_commit = repo.head_commit()?.context("HEAD has no commit")?;
+        println!("Merge committed: {}", repo.commit_merge()?);
         if wc_gpkg.exists() {
-            refresh_working_copy(&root, &wc_gpkg)?;
+            update_working_copy(&root, &wc_gpkg, &old_commit)?;
         }
         return Ok(());
     }
@@ -2548,23 +2608,41 @@ fn cmd_merge(branch: Option<&str>, abort: bool, cont: bool) -> Result<()> {
     refuse_to_discard_edits(&edited)?;
     refuse_staged_changes(&repo)?;
     let branch = branch.context("specify a branch to merge")?;
-    let result = repo.merge(branch)?;
-    if result.success {
-        println!("{}", result.message.trim());
-        if wc_gpkg.exists() {
-            refresh_working_copy(&root, &wc_gpkg)?;
+    merge_and_update_working_copy(&root, branch, &format!("branch '{branch}'"))
+}
+
+fn merge_and_update_working_copy(root: &Path, theirs: &str, description: &str) -> Result<()> {
+    let repo = Repository::open(root)?;
+    let old_commit = repo.head_commit()?;
+    match merge::merge_into_head(&repo, theirs, description)? {
+        MergeOutcome::UpToDate => {
+            println!("Already up to date.");
+            return Ok(());
         }
-    } else {
-        println!("{}", result.message.trim());
-        if !result.conflicts.is_empty() {
-            println!("\nConflicts:");
-            for c in &result.conflicts {
-                println!("  {c}");
-            }
+        MergeOutcome::Conflicts => {
+            let conflicts = repo.list_conflicts()?.len();
+            println!("The merge has {conflicts} conflict(s) and is not committed.\n\nConflicts:");
+            print_conflicts(root, &repo)?;
             println!(
-                "\nResolve with `ggt resolve --ours` or `ggt resolve --theirs`, one path at a time or all at once, then `ggt merge --continue`."
+                "\nResolve with `ggt resolve --ours` or `ggt resolve --theirs`, one path at a time or all at once, then `ggt merge --continue`. Both keep the edits of the other side that do not conflict. `--attribute NAME` resolves one attribute. `ggt merge --abort` drops the merge."
             );
+            return Ok(());
         }
+        MergeOutcome::Merged(message) => println!("{message}"),
+    }
+    let wc_gpkg = wc_path(root)?;
+    if !wc_gpkg.exists() {
+        return Ok(());
+    }
+    match old_commit {
+        Some(old_commit) => update_working_copy(root, &wc_gpkg, &old_commit),
+        None => refresh_working_copy(root, &wc_gpkg),
+    }
+}
+
+fn print_conflicts(root: &Path, repo: &Repository) -> Result<()> {
+    for line in merge::describe_conflicts(root, repo)? {
+        println!("  {line}");
     }
     Ok(())
 }
@@ -2588,12 +2666,8 @@ fn cmd_pull(remote: &str, branch: Option<&str>) -> Result<()> {
     refuse_to_discard_edits(&datasets_with_edits(&root, &wc_gpkg)?)?;
     refuse_during_a_merge(&repo)?;
     refuse_staged_changes(&repo)?;
-    let out = repo.pull(remote, branch)?;
-    println!("{out}");
-    if wc_gpkg.exists() {
-        refresh_working_copy(&root, &wc_gpkg)?;
-    }
-    Ok(())
+    let fetched = repo.fetch(remote, branch)?;
+    merge_and_update_working_copy(&root, &fetched.commit, &fetched.description)
 }
 
 fn cmd_remote_add(name: &str, url: &str) -> Result<()> {
@@ -2713,14 +2787,13 @@ fn cmd_create_workingcopy(target: &str) -> Result<()> {
 
 fn cmd_conflicts_list() -> Result<()> {
     let root = find_repo_root()?;
-    let conflicts = Repository::open(&root)?.list_conflicts()?;
+    let repo = Repository::open(&root)?;
+    let conflicts = repo.list_conflicts()?;
     if conflicts.is_empty() {
         println!("No conflicts.");
     } else {
         println!("{} conflict(s):", conflicts.len());
-        for c in &conflicts {
-            println!("  {c}");
-        }
+        print_conflicts(&root, &repo)?;
     }
     Ok(())
 }
@@ -2736,6 +2809,7 @@ fn cmd_resolve(
     conflict: Option<&str>,
     with_strategy: Option<&str>,
     with_file: Option<&Path>,
+    attribute: Option<&str>,
     theirs: bool,
     ours: bool,
 ) -> Result<()> {
@@ -2762,9 +2836,8 @@ fn cmd_resolve(
             _ => bail!("{} is not a GeoJSON Feature", file_path.display()),
         };
         let values = geojson_feature_values(feature, &meta.schema)?;
-        let legend_ids = meta.schema.value_columns().iter().map(|c| c.id).collect();
         let stored = StoredFeature {
-            legend_hash: Legend::new(legend_ids).hash(),
+            legend_hash: meta.schema.legend().hash(),
             values: stored_values(&meta.schema, &values)?,
         };
         let conflict_path = root.join(conflict);
@@ -2803,27 +2876,66 @@ fn cmd_resolve(
         )?
     };
 
+    if let Some(attribute) = attribute {
+        let version = match strategy {
+            "ours" => ConflictVersion::Ours,
+            "theirs" => ConflictVersion::Theirs,
+            "ancestor" => ConflictVersion::Ancestor,
+            _ => bail!("--attribute needs --ours, --theirs or --with ancestor"),
+        };
+        let resolved = merge::resolve_attribute(
+            &root,
+            &repo,
+            &conflicts.into_iter().collect(),
+            attribute,
+            version,
+        )?;
+        println!(
+            "Took {attribute} from '{strategy}' in {resolved} feature(s), {} conflict(s) left",
+            repo.list_conflicts()?.len()
+        );
+        return Ok(());
+    }
+
+    let conflict_count = conflicts.len();
+    let side = match strategy {
+        "ours" => Some(ConflictVersion::Ours),
+        "theirs" => Some(ConflictVersion::Theirs),
+        _ => None,
+    };
+    if let Some(side) = side {
+        let (features, files): (Vec<String>, Vec<String>) = conflicts
+            .into_iter()
+            .partition(|path| path.contains(&format!("/{FEATURE_DIR}/")));
+        merge::resolve_features(&root, &repo, &features.into_iter().collect(), side)?;
+        repo.take_conflict_version(&files, side)?;
+        conflicts = files;
+    }
+
     match strategy {
-        "ours" => repo.take_conflict_version(&conflicts, ConflictVersion::Ours)?,
-        "theirs" => repo.take_conflict_version(&conflicts, ConflictVersion::Theirs)?,
+        "ours" | "theirs" => {}
         "ancestor" => repo.take_conflict_version(&conflicts, ConflictVersion::Ancestor)?,
         "delete" => {
             for path in &conflicts {
                 repo.remove_worktree_file(path)?;
             }
         }
-        // git's merge result stays in the tree
-        "workingcopy" => {}
+        // files keep git's merge result, and the geopackage has our version of a feature
+        "workingcopy" => {
+            let conflicts_in_features: Vec<String> = conflicts
+                .iter()
+                .filter(|path| path.contains(&format!("/{FEATURE_DIR}/")))
+                .cloned()
+                .collect();
+            repo.take_conflict_version(&conflicts_in_features, ConflictVersion::Ours)?;
+        }
         _ => bail!(
             "unknown resolution strategy: {strategy}. Use: ours, theirs, ancestor, delete, workingcopy"
         ),
     }
 
     repo.resolve_conflicts(&conflicts)?;
-    println!(
-        "Resolved {} conflict(s) with strategy '{strategy}'",
-        conflicts.len()
-    );
+    println!("Resolved {conflict_count} conflict(s) with strategy '{strategy}'");
     Ok(())
 }
 
@@ -2872,7 +2984,7 @@ fn cmd_export(
         let ps: PathStructure = if let Some(d) = ps_data {
             serde_json::from_slice(&d)?
         } else {
-            PathStructure::default()
+            PathStructure::KART_LEGACY
         };
         let meta = DatasetMeta {
             title: String::from_utf8_lossy(&title_data).trim().to_string(),

@@ -2,6 +2,6 @@ pub mod repo;
 pub mod tree;
 
 pub use repo::{
-    BranchInfo, ConflictVersion, DiffEntry, DiffStatus, FEATURE_DIR, INDEX, LogEntry, MergeResult,
-    RemoteInfo, Repository,
+    BranchInfo, ChangedFile, ConflictVersion, DiffEntry, DiffStatus, FEATURE_DIR, FetchedBranch,
+    INDEX, LogEntry, RemoteInfo, Repository, UnmergedFile,
 };

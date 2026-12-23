@@ -3,44 +3,42 @@ use uuid::Uuid;
 
 use crate::value::ColumnValue;
 
-/// A legend maps stored feature values back to column IDs.
-///
-/// When a feature is written, the legend records which columns existed
-/// at the time of writing. When reading the feature later (after schema
-/// changes), the legend enables mapping values to the correct columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Legend {
-    /// Ordered list of column IDs at the time of writing.
-    pub column_ids: Vec<Uuid>,
+    pub primary_key_columns: Vec<Uuid>,
+    pub value_columns: Vec<Uuid>,
 }
 
+// kart keeps the first 160 bits of the sha256 hash
+const HASH_LENGTH: usize = 40;
+
 impl Legend {
-    /// Create a new legend from column IDs.
-    pub fn new(column_ids: Vec<Uuid>) -> Self {
-        Self { column_ids }
-    }
-
-    /// Compute the SHA-256 hash of the legend (used as filename).
     pub fn hash(&self) -> String {
-        let bytes = self.to_msgpack();
-        let digest = Sha256::digest(&bytes);
-        hex::encode(digest)
+        let mut hash = hex::encode(Sha256::digest(self.to_msgpack()));
+        hash.truncate(HASH_LENGTH);
+        hash
     }
 
-    /// Serialize to MessagePack (Kart-compatible).
     pub fn to_msgpack(&self) -> Vec<u8> {
-        // Kart stores legends as msgpack arrays of UUID strings
-        let ids: Vec<String> = self.column_ids.iter().map(|id| id.to_string()).collect();
-        rmp_serde::to_vec(&ids).expect("legend serialization should not fail")
+        let strings = |ids: &[Uuid]| -> Vec<String> { ids.iter().map(Uuid::to_string).collect() };
+        rmp_serde::to_vec(&(
+            strings(&self.primary_key_columns),
+            strings(&self.value_columns),
+        ))
+        .expect("legend serialization should not fail")
     }
 
-    /// Deserialize from MessagePack.
     pub fn from_msgpack(data: &[u8]) -> Result<Self, LegendError> {
-        let ids: Vec<String> =
+        let (primary_key_columns, value_columns): (Vec<String>, Vec<String>) =
             rmp_serde::from_slice(data).map_err(|e| LegendError::Decode(e.to_string()))?;
-        let column_ids: Result<Vec<Uuid>, _> = ids.iter().map(|s| Uuid::parse_str(s)).collect();
+        let parse = |ids: Vec<String>| -> Result<Vec<Uuid>, LegendError> {
+            ids.iter()
+                .map(|id| Uuid::parse_str(id).map_err(|e| LegendError::Decode(e.to_string())))
+                .collect()
+        };
         Ok(Self {
-            column_ids: column_ids.map_err(|e| LegendError::Decode(e.to_string()))?,
+            primary_key_columns: parse(primary_key_columns)?,
+            value_columns: parse(value_columns)?,
         })
     }
 
@@ -58,7 +56,7 @@ impl Legend {
 
         // Build id -> value map from legend + stored values
         let id_values: HashMap<&Uuid, &ColumnValue> =
-            self.column_ids.iter().zip(values.iter()).collect();
+            self.value_columns.iter().zip(values.iter()).collect();
 
         // Map to current schema
         let mut row = HashMap::new();
@@ -70,21 +68,6 @@ impl Legend {
             row.insert(col.name.clone(), val);
         }
         row
-    }
-
-    /// Get column names in legend order, using the current schema for name lookups.
-    pub fn column_names(&self, schema: &crate::schema::Schema) -> Vec<String> {
-        self.column_ids
-            .iter()
-            .map(|id| {
-                schema
-                    .0
-                    .iter()
-                    .find(|c| c.id == *id)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| id.to_string())
-            })
-            .collect()
     }
 }
 
@@ -107,20 +90,11 @@ mod tests {
 
     #[test]
     fn test_legend_roundtrip() {
-        let ids = vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-        let legend = Legend::new(ids.clone());
-        let bytes = legend.to_msgpack();
-        let decoded = Legend::from_msgpack(&bytes).unwrap();
-        assert_eq!(decoded.column_ids, ids);
-    }
-
-    #[test]
-    fn test_legend_hash_deterministic() {
-        let ids = vec![Uuid::new_v4(), Uuid::new_v4()];
-        let legend = Legend::new(ids);
-        let h1 = legend.hash();
-        let h2 = legend.hash();
-        assert_eq!(h1, h2);
-        assert_eq!(h1.len(), 64); // SHA-256 hex = 64 chars
+        let legend = Legend {
+            primary_key_columns: vec![Uuid::new_v4()],
+            value_columns: vec![Uuid::new_v4(), Uuid::new_v4()],
+        };
+        let decoded = Legend::from_msgpack(&legend.to_msgpack()).unwrap();
+        assert_eq!(decoded, legend);
     }
 }
